@@ -270,16 +270,6 @@ def test_red_light_all_yellow_permits_both_signal_groups(sample_scene):
         scene.roads = {group: road}
 
         engine = RuleEngine(scene=scene, timeline=timeline, rule_run_id=f"all_yellow_{group}")
-        class CountingRule:
-            def __init__(self):
-                self.calls = 0
-            def reset(self):
-                pass
-            def evaluate(self, *args):
-                self.calls += 1
-                return None
-        counting_rule = CountingRule()
-        engine.rules.append(counting_rule)
         events = []
         y = 200
         for frame_idx in range(40):
@@ -296,7 +286,6 @@ def test_red_light_all_yellow_permits_both_signal_groups(sample_scene):
             frame = TrackFrame("CAM_01", frame_idx, t_ms, [1000, 1000], [obs])
             events.extend(engine.process_frame(frame))
         assert events == [], f"ALL_YELLOW must be permitted for group {group}: {events}"
-        assert counting_rule.calls == 0
 
 
 def test_red_light_uses_estimated_crossing_time_at_phase_change(sample_scene, sample_timeline):

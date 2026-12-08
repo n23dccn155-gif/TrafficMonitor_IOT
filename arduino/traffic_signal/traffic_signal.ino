@@ -16,7 +16,6 @@ bool transitioning = false;
 unsigned long phaseStarted = 0;
 unsigned long durations[] = {5000, 2000, 5000, 2000};
 const unsigned long clearanceMs = 500;
-const unsigned long yellowFlashMs = 500;
 char command[80];
 byte commandLength = 0;
 
@@ -115,11 +114,6 @@ void loop() {
     }
   }
   unsigned long elapsed = millis() - phaseStarted;
-  if (phase == ALL_YELLOW && !transitioning) {
-    bool lampsOn = (elapsed / yellowFlashMs) % 2 == 0;
-    digitalWrite(3, lampsOn ? HIGH : LOW);
-    digitalWrite(6, lampsOn ? HIGH : LOW);
-  }
   if (transitioning && elapsed >= clearanceMs) {
     transitioning = false;
     showPhase(pendingPhase);
