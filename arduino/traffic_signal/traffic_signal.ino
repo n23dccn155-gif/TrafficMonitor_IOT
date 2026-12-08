@@ -19,6 +19,8 @@ const unsigned long clearanceMs = 500;
 const unsigned long yellowFlashMs = 500;
 char command[80];
 byte commandLength = 0;
+bool lineOverflow = false;
+bool lastYellowFlashOn = false;
 
 void showPhase(Phase next) {
   // Turn every lamp off before enabling the requested pair.
@@ -30,7 +32,8 @@ void showPhase(Phase next) {
   if (next == B_GREEN) { digitalWrite(2, HIGH); digitalWrite(7, HIGH); }
   if (next == B_YELLOW) { digitalWrite(2, HIGH); digitalWrite(6, HIGH); }
   if (next == ALL_RED) { digitalWrite(2, HIGH); digitalWrite(5, HIGH); }
-  if (next == ALL_YELLOW) { digitalWrite(3, HIGH); digitalWrite(6, HIGH); }
+  if (next == ALL_YELLOW) { digitalWrite(3, HIGH); digitalWrite(6, HIGH); lastYellowFlashOn = true; }
+  else { lastYellowFlashOn = false; }
 }
 
 void requestPhase(Phase next) {
@@ -38,7 +41,12 @@ void requestPhase(Phase next) {
                   (next == B_GREEN || next == B_YELLOW);
   crossing |= (phase == B_GREEN || phase == B_YELLOW) &&
               (next == A_GREEN || next == A_YELLOW);
-  if (crossing) {
+  // In server-driven MANUAL mode the seamless A_YELLOW -> B_GREEN /
+  // B_YELLOW -> A_GREEN handover matches LiveSignalTimer (no extra 500ms
+  // ALL_RED). AUTO and direct green<->green jumps keep the clearance.
+  bool manualYellowToGreen = !automatic &&
+      ((phase == A_YELLOW && next == B_GREEN) || (phase == B_YELLOW && next == A_GREEN));
+  if (crossing && !manualYellowToGreen) {
     pendingPhase = next;
     transitioning = true;
     showPhase(ALL_RED);
@@ -68,7 +76,8 @@ void handleCommand(char *line) {
   if (strcmp(line, "STATUS") == 0) { reportState(); return; }
   unsigned int ag, ay, bg, by;
   char extra;
-  if (sscanf(line, "AUTO %u %u %u %u %c", &ag, &ay, &bg, &by, &extra) == 4 &&
+  if (strchr(line, '-') == NULL &&
+      sscanf(line, "AUTO %u %u %u %u %c", &ag, &ay, &bg, &by, &extra) == 4 &&
       ag >= 3 && ag <= 120 && bg >= 3 && bg <= 120 &&
       ay >= 1 && ay <= 10 && by >= 1 && by <= 10) {
     durations[0] = (unsigned long)ag * 1000;
@@ -103,22 +112,31 @@ void loop() {
   while (Serial.available()) {
     char c = Serial.read();
     if (c == '\n') {
-      command[commandLength] = '\0';
-      if (commandLength && command[commandLength - 1] == '\r') command[--commandLength] = '\0';
-      handleCommand(command);
+      if (!lineOverflow) {
+        command[commandLength] = '\0';
+        if (commandLength && command[commandLength - 1] == '\r') command[--commandLength] = '\0';
+        handleCommand(command);
+      }
+      lineOverflow = false;
       commandLength = 0;
+    } else if (lineOverflow) {
+      // Already reported; drop characters until the line terminator resyncs us.
     } else if (commandLength < sizeof(command) - 1) {
       command[commandLength++] = c;
     } else {
       commandLength = 0;
+      lineOverflow = true;
       Serial.println(F("ERROR command_too_long"));
     }
   }
   unsigned long elapsed = millis() - phaseStarted;
   if (phase == ALL_YELLOW && !transitioning) {
     bool lampsOn = (elapsed / yellowFlashMs) % 2 == 0;
-    digitalWrite(3, lampsOn ? HIGH : LOW);
-    digitalWrite(6, lampsOn ? HIGH : LOW);
+    if (lampsOn != lastYellowFlashOn) {
+      digitalWrite(3, lampsOn ? HIGH : LOW);
+      digitalWrite(6, lampsOn ? HIGH : LOW);
+      lastYellowFlashOn = lampsOn;
+    }
   }
   if (transitioning && elapsed >= clearanceMs) {
     transitioning = false;

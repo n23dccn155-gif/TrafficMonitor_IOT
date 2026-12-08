@@ -464,6 +464,57 @@ def test_green_crossing_one_line_does_not_hide_later_red_crossing(sample_scene, 
     assert "stop_A2" in events[0].reason
 
 
+def test_red_light_stopping_exactly_on_stop_line_is_not_a_violation(sample_scene, sample_timeline):
+    """crossing_fraction == 1.0 means the car stops on the line, not past it."""
+    from src.traffic_monitor.traffic_rules.rules.red_light import RedLightRule
+
+    rule = RedLightRule("exact_line_test")
+    events = []
+    # stop_A1 is horizontal at y=300 across x in [0, 500]; ALL_RED starts at 1500ms.
+    for index, (y, at_ms) in enumerate(((290, 1500), (300, 1600))):
+        obs = TrackObservation(track_id=801, ground_point_xy=[250, y],
+                               bbox_xyxy=[230, y - 40, 270, y])
+        frame = TrackFrame("CAM_01", index, at_ms, [1000, 1000], [obs])
+        event = rule.evaluate(obs, frame, sample_scene, sample_timeline)
+        if event:
+            events.append(event)
+    assert events == []
+
+
+def test_red_light_ignores_long_detection_gap(sample_scene, sample_timeline):
+    """A detection missing for longer than max_gap_ms must not be connected."""
+    from src.traffic_monitor.traffic_rules.rules.red_light import RedLightRule
+
+    rule = RedLightRule("gap_test", max_gap_ms=1500)
+    events = []
+    for index, (y, at_ms) in enumerate(((250, 1400), (400, 4000))):
+        obs = TrackObservation(track_id=802, ground_point_xy=[250, y],
+                               bbox_xyxy=[230, y - 40, 270, y])
+        frame = TrackFrame("CAM_01", index, at_ms, [1000, 1000], [obs])
+        event = rule.evaluate(obs, frame, sample_scene, sample_timeline)
+        if event:
+            events.append(event)
+    assert events == []
+
+
+def test_signal_timeline_same_ms_changes_sort_by_seq():
+    timeline = SignalTimeline(
+        timeline_id="same_ms", version=1, video_id="v", mode="simulation",
+        changes=[
+            SignalChange(at_video_ms=1000, phase="B_GREEN", seq=2),
+            SignalChange(at_video_ms=1000, phase="A_YELLOW", seq=1),
+        ],
+    )
+    assert timeline.get_phase_at(999) == "UNKNOWN"
+    assert timeline.get_phase_at(1000) == "B_GREEN"
+
+
+@pytest.mark.parametrize("duration_key", ["a_green_sec", "b_green_sec", "yellow_sec", "all_red_sec"])
+def test_timeline_generator_rejects_sub_millisecond_durations(duration_key):
+    with pytest.raises(ValueError):
+        TimelineGenerator.generate_timed(duration_ms=1000, **{duration_key: 0.0001})
+
+
 def test_timeline_generator_never_concurrent_green():
     """Verify TimelineGenerator strict invariant: A_GREEN and B_GREEN NEVER overlap."""
     timeline = TimelineGenerator.generate_timed(
@@ -501,3 +552,144 @@ def test_fake_serial_adapter():
     assert disconnected_adapter.is_connected() is False
     err_ack = disconnected_adapter.send_phase("A_GREEN", command_id=3)
     assert err_ack["status"] == "ERROR"
+
+
+def test_rule_engine_prunes_stale_track_history(sample_scene):
+    engine = RuleEngine(scene=sample_scene, timeline=None, rule_run_id="prune_run")
+    frame0 = TrackFrame(
+        camera_id="CAM_01", frame_index=0, video_timestamp_ms=0, processing_size=[1000, 1000],
+        tracks=[TrackObservation(track_id=88, ground_point_xy=[250, 100], bbox_xyxy=[230, 60, 270, 100])],
+    )
+    engine.process_frame(frame0)
+    assert all(("seg0", 88) in rule._track_history for rule in engine.rules[:2])
+
+    for rule in engine.rules:
+        rule.prune(current_frame_index=700, current_ms=70_000)
+    assert all(("seg0", 88) not in rule._track_history for rule in engine.rules)
+
+
+def test_red_light_ignores_backward_timestamp(sample_scene, sample_timeline):
+    from src.traffic_monitor.traffic_rules.rules.red_light import RedLightRule
+
+    rule = RedLightRule("backward_ts")
+    f1 = TrackFrame(
+        "CAM_01", 0, 1600, [1000, 1000],
+        [TrackObservation(track_id=15, ground_point_xy=[250, 280], bbox_xyxy=[230, 240, 270, 280])],
+    )
+    f2 = TrackFrame(
+        "CAM_01", 1, 1550, [1000, 1000],
+        [TrackObservation(track_id=15, ground_point_xy=[250, 320], bbox_xyxy=[230, 280, 270, 320])],
+    )
+    assert rule.evaluate(f1.tracks[0], f1, sample_scene, sample_timeline) is None
+    assert rule.evaluate(f2.tracks[0], f2, sample_scene, sample_timeline) is None
+
+
+def test_pyserial_adapter_rejects_error_response(monkeypatch):
+    import sys
+    from types import SimpleNamespace
+    from src.traffic_monitor.traffic_rules.signal_controller import PySerialAdapter
+
+    class FakePort:
+        is_open = True
+
+        def reset_input_buffer(self):
+            pass
+
+        def write(self, _data):
+            pass
+
+        def readline(self):
+            return b"ERROR invalid_command\n"
+
+        def close(self):
+            self.is_open = False
+
+    monkeypatch.setitem(sys.modules, "serial", SimpleNamespace(Serial=lambda *a, **kw: FakePort()))
+    monkeypatch.setattr("src.traffic_monitor.traffic_rules.signal_controller.time.sleep", lambda _: None)
+    adapter = PySerialAdapter(port="COM3")
+    res = adapter.send_phase("A_GREEN", command_id=7)
+    assert res["status"] == "ERROR"
+    assert "ERROR invalid_command" in res["error"]
+    adapter.close()
+    assert adapter.is_connected() is False
+
+
+def test_wrong_way_detects_uturn_and_ignores_brief_reverse(sample_scene):
+    from src.traffic_monitor.traffic_rules.rules.wrong_way import WrongWayRule
+
+    rule = WrongWayRule("uturn_run")
+    # Vehicle drives legally downward for 12 frames, then U-turns upwards in the same lane.
+    ys_uturn = [100 + i * 10 for i in range(12)] + [210 - j * 10 for j in range(1, 12)]
+    uturn_events = []
+    for idx, y in enumerate(ys_uturn):
+        frame = TrackFrame(
+            camera_id="CAM_01", frame_index=idx, video_timestamp_ms=idx * 100,
+            processing_size=[1000, 1000],
+            tracks=[TrackObservation(
+                track_id=501, vehicle_type="car",
+                bbox_xyxy=[200, y - 30, 240, y], ground_point_xy=[220, y],
+            )],
+        )
+        ev = rule.evaluate(frame.tracks[0], frame, sample_scene, None)
+        if ev:
+            uturn_events.append(ev)
+    assert len(uturn_events) == 1
+    assert uturn_events[0].rule_type == "wrong_way"
+
+    # Brief 1-2 frame backup followed by forward movement must NOT trigger a false positive.
+    rule_brief = WrongWayRule("brief_backup_run")
+    ys_backup = [100, 120, 140, 125, 110, 130, 150, 170]
+    brief_events = []
+    for idx, y in enumerate(ys_backup):
+        frame = TrackFrame(
+            camera_id="CAM_01", frame_index=idx, video_timestamp_ms=idx * 100,
+            processing_size=[1000, 1000],
+            tracks=[TrackObservation(
+                track_id=502, vehicle_type="car",
+                bbox_xyxy=[200, y - 30, 240, y], ground_point_xy=[220, y],
+            )],
+        )
+        ev = rule_brief.evaluate(frame.tracks[0], frame, sample_scene, None)
+        if ev:
+            brief_events.append(ev)
+    assert brief_events == []
+
+
+def test_live_rule_engine_tolerates_single_dropped_frame_and_confirms_faster(sample_scene, sample_timeline):
+    """Chế độ Live (2 frame, max_frame_gap=2) bắt ngược chiều & lấn vạch nhanh và không mất chuỗi khi hở 1 frame."""
+    engine = RuleEngine(
+        scene=sample_scene,
+        timeline=sample_timeline,
+        rule_run_id="live_fast_rule",
+        wrong_way_min_frames=2,
+        wrong_way_min_displacement_px=15.0,
+        lane_min_frames=2,
+        max_frame_gap=2,
+    )
+    events = []
+    # Xe đi ngược chiều trong A1, hở mất frame_index=2 nhưng vẫn bắt được ở frame_index=3.
+    for frame_idx, y in ((0, 700), (1, 660), (3, 620)):
+        frame = TrackFrame(
+            camera_id="CAM_01", frame_index=frame_idx, video_timestamp_ms=frame_idx * 100,
+            processing_size=[1000, 1000],
+            tracks=[TrackObservation(
+                track_id=801, vehicle_type="car",
+                bbox_xyxy=[230, y - 40, 270, y], ground_point_xy=[250, y],
+            )],
+        )
+        events.extend(engine.process_frame(frame))
+    assert [(e.rule_type, e.track_id) for e in events] == [("wrong_way", 801)]
+
+    # Xe lấn sang làn đối diện (x > 508), hở 1 frame vẫn bắt sau 2 lần xác nhận.
+    lane_events = []
+    for frame_idx, x in ((10, 480), (11, 515), (13, 520)):
+        frame = TrackFrame(
+            camera_id="CAM_01", frame_index=frame_idx, video_timestamp_ms=frame_idx * 100,
+            processing_size=[1000, 1000],
+            tracks=[TrackObservation(
+                track_id=802, vehicle_type="car",
+                bbox_xyxy=[x - 15, 110, x + 15, 150], ground_point_xy=[x, 150],
+            )],
+        )
+        lane_events.extend(engine.process_frame(frame))
+    assert [(e.rule_type, e.track_id) for e in lane_events] == [("lane_encroachment", 802)]

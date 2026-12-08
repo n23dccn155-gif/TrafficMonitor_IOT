@@ -20,6 +20,11 @@ def get_safe_video_path(filename: str) -> Path:
     """Validate that filename resides strictly inside DATA_RAW_DIR.
     Prevents path traversal attacks.
     """
+    if not filename or filename in (".", ".."):
+        raise PermissionError(f"Access denied: invalid video name {filename!r}")
+    separators = {sep for sep in ("/", "\\", os.sep, os.altsep) if sep}
+    if any(sep in filename for sep in separators):
+        raise PermissionError(f"Access denied: path traversal attempt detected for {filename}")
     clean_name = os.path.basename(filename)
     raw_dir = settings.DATA_RAW_DIR.resolve()
     target_path = (raw_dir / clean_name).resolve()
@@ -61,7 +66,7 @@ def list_raw_videos() -> list:
     for f in sorted(raw_dir.glob("*.mp4")):
         # Sync or get from VideoAsset
         asset, created = VideoAsset.objects.get_or_create(filename=f.name)
-        if created or asset.duration_ms == 0:
+        if created or asset.duration_ms == 0 or asset.size_bytes != f.stat().st_size:
             meta = get_video_metadata(f)
             asset.duration_ms = meta["duration_ms"]
             asset.fps = meta["fps"]
@@ -100,6 +105,11 @@ def stream_video_with_range(request, filename: str) -> HttpResponse:
         first_byte, last_byte = range_match.groups()
         first_byte = int(first_byte) if first_byte else 0
         last_byte = int(last_byte) if last_byte else file_size - 1
+        if (file_size == 0 or first_byte >= file_size or first_byte > last_byte):
+            response = HttpResponse(status=416)
+            response["Content-Range"] = f"bytes */{file_size}"
+            response["Accept-Ranges"] = "bytes"
+            return response
         if last_byte >= file_size:
             last_byte = file_size - 1
         length = last_byte - first_byte + 1

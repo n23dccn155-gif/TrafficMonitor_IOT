@@ -44,10 +44,10 @@ def parse_args() -> argparse.Namespace:
         parser.error("--width and --max-frames must be positive")
     if not args.source.is_file():
         parser.error(f"Input video not found: {args.source}")
-    if not (TECHGAR_ROOT / "src" / "techgar" / "motion_tracker.py").is_file():
+    local_tracker = Path(__file__).resolve().parent / "techgar_motion" / "motion_tracker.py"
+    if not local_tracker.is_file() and not (TECHGAR_ROOT / "src" / "techgar" / "motion_tracker.py").is_file():
         parser.error(
-            f"TechGAR reference missing: {TECHGAR_ROOT}. "
-            "Option 2 needs the separate TechGAR repository; set TECHGAR_ROOT to its backend/main_detect directory."
+            f"TechGAR tracker missing: neither {local_tracker} nor {TECHGAR_ROOT} was found."
         )
     return args
 
@@ -99,8 +99,12 @@ def draw_overlay(frame, records: list[dict], frame_index: int, timestamp_ms: int
 
 def main() -> None:
     args = parse_args()
-    sys.path.insert(0, str(TECHGAR_ROOT / "src"))
-    from techgar.motion_tracker import MotionVehicleTracker
+    local_tracker = Path(__file__).resolve().parent / "techgar_motion" / "motion_tracker.py"
+    if local_tracker.is_file():
+        from techgar_motion.motion_tracker import MotionVehicleTracker
+    else:
+        sys.path.insert(0, str(TECHGAR_ROOT / "src"))
+        from techgar.motion_tracker import MotionVehicleTracker
 
     capture = cv2.VideoCapture(str(args.source))
     if not capture.isOpened():
@@ -117,6 +121,11 @@ def main() -> None:
         raise SystemExit("Video does not report a usable frame size")
     width = min(args.width, source_width)
     height = round(source_height * width / source_width)
+    width -= width % 2
+    height -= height % 2
+    if width < 2 or height < 2:
+        capture.release()
+        raise SystemExit("Video dimensions are too small")
 
     args.output.mkdir(parents=True, exist_ok=True)
     video_path = args.output / "annotated.mp4"

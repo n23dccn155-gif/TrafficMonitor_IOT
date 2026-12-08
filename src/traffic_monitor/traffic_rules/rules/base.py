@@ -41,6 +41,26 @@ class BaseRule(ABC):
         self._states.clear()
         self._track_history.clear()
 
+    def prune(
+        self,
+        current_frame_index: int,
+        current_ms: int,
+        max_idle_frames: int = 600,
+        max_idle_ms: int = 60_000,
+    ) -> int:
+        """Remove stale per-track history so long live runs do not leak memory."""
+        stale_keys = []
+        for key, hist in self._track_history.items():
+            last_frame = hist.get("last_frame_index")
+            last_ms = hist.get("prev_ms")
+            if last_frame is not None and current_frame_index - last_frame > max_idle_frames:
+                stale_keys.append(key)
+            elif last_ms is not None and current_ms - last_ms > max_idle_ms:
+                stale_keys.append(key)
+        for key in stale_keys:
+            self._track_history.pop(key, None)
+        return len(stale_keys)
+
     @abstractmethod
     def evaluate(
         self,

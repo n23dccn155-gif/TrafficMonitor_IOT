@@ -8,6 +8,7 @@ const boxes = [];
 const labels = [];
 let clears = 0;
 let points = [];
+let setDashCalls = [];
 const ctx = {
   clearRect() { clears++; }, beginPath() { points = []; },
   moveTo(x, y) { points.push([x, y]); },
@@ -15,7 +16,8 @@ const ctx = {
   closePath() {}, fill() {},
   stroke() { strokes.push({ points, color: this.strokeStyle }); },
   strokeRect(x, y, width, height) { boxes.push([x, y, width, height]); },
-  fillRect() {}, fillText(value) { labels.push(value); }, arc() {}, setLineDash() {},
+  fillRect() {}, fillText(value) { labels.push(value); }, arc() {},
+  setLineDash(dash) { setDashCalls.push(dash); },
   measureText() { return { width: 20 }; },
 };
 const canvas = { width: 0, height: 0, getContext: () => ctx,
@@ -64,4 +66,26 @@ const clearsBefore = clears;
 player.setLiveFrame({ frame_index: 7, segment_id: "seg0", processing_size: [320, 240], tracks: [] });
 player.resizeCanvas();
 assert.equal(clears, clearsBefore);
+
+// Coasted live tracks ("prediction") must draw with solid borders (no dashed flicker)
+// and smooth lerp transitions must track consecutive frame updates without breaking.
+setDashCalls = [];
+player.setLiveFrame({
+  frame_index: 8, segment_id: "seg0", processing_size: [320, 240],
+  tracks: [{
+    track_id: 99, vehicle_type: "car", observation_kind: "prediction",
+    bbox_xyxy: [32, 24, 64, 48], ground_point_xy: [48, 48],
+  }],
+});
+assert.ok(labels.some((label) => label.includes("ID:99 car")));
+assert.ok(setDashCalls.every((dash) => dash.length === 0));
+player.setLiveFrame({
+  frame_index: 9, segment_id: "seg0", processing_size: [320, 240],
+  tracks: [{
+    track_id: 99, vehicle_type: "car", observation_kind: "detection",
+    bbox_xyxy: [64, 24, 96, 48], ground_point_xy: [80, 48],
+  }],
+});
+assert.equal(player._hasActiveLerp(), true);
+
 console.log("live overlay mapping, opacity and detection boxes OK");

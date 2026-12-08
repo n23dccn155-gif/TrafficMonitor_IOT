@@ -11,8 +11,9 @@ from .base import BaseRule, RuleState
 
 
 class RedLightRule(BaseRule):
-    def __init__(self, rule_run_id: str):
+    def __init__(self, rule_run_id: str, max_gap_ms: int = 1500):
         super().__init__("red_light", rule_run_id)
+        self.max_gap_ms = max_gap_ms
 
     def evaluate(
         self,
@@ -47,9 +48,15 @@ class RedLightRule(BaseRule):
         prev_ms = hist["prev_ms"]
         hist["prev_pt"] = pt
         hist["prev_ms"] = frame.video_timestamp_ms
+        hist["last_frame_index"] = frame.frame_index
 
         if prev_pt is None:
             return None
+        if prev_ms is not None:
+            delta_ms = frame.video_timestamp_ms - prev_ms
+            if delta_ms < 0 or delta_ms > self.max_gap_ms:
+                # Backward or overly long gap: do not draw a straight line over the gap.
+                return None
 
         # Check each road's stop lines (supports 2 or more points polyline)
         for road_key, road in scene.roads.items():
@@ -59,12 +66,14 @@ class RedLightRule(BaseRule):
                 if stop_line.id in hist["passed_on_permitted_phase"]:
                     continue
 
-                # Check if movement from prev_pt to pt intersects ANY segment of the stop line
+                # Check if movement from prev_pt to pt intersects ANY segment of the stop line.
+                # fraction == 1.0 means the car stops exactly on the line (not a crossing yet).
                 crossing_fraction = None
                 for i in range(len(stop_line.line) - 1):
                     s1, s2 = stop_line.line[i], stop_line.line[i + 1]
-                    crossing_fraction = segment_intersection_fraction(prev_pt, pt, s1, s2)
-                    if crossing_fraction is not None:
+                    fraction = segment_intersection_fraction(prev_pt, pt, s1, s2)
+                    if fraction is not None and 0.0 <= fraction < 1.0:
+                        crossing_fraction = fraction
                         break
 
                 if crossing_fraction is not None:
@@ -84,15 +93,16 @@ class RedLightRule(BaseRule):
                     current_phase = timeline.get_phase_at(crossing_ms)
 
                     if current_phase == "UNKNOWN":
-                        # Insufficient evidence due to missing signal log
-                        return None
+                        # Insufficient evidence due to missing signal log; keep checking
+                        # the remaining stop lines in this same frame.
+                        continue
 
                     # Yellow is a separate phase; crossing on one's own yellow
                     # must not be reported as a red-light violation.
                     # ALL_YELLOW means both directions show yellow, so either group may pass.
                     if current_phase in {f"{road.signal_group}_GREEN", f"{road.signal_group}_YELLOW", "ALL_YELLOW"}:
                         hist["passed_on_permitted_phase"].add(stop_line.id)
-                        return None
+                        continue
                     else:
                         # Crossed stop line while this road's signal is red.
                         self.lock_track(frame.segment_id, observation.track_id)

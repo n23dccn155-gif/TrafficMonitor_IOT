@@ -20,6 +20,8 @@ def normalize_droidcam_url(url: str) -> str:
     if not url:
         return ""
     if url.startswith("mock:"):
+        if url != "mock://droidcam":
+            raise ValueError("Chỉ hỗ trợ luồng giả lập mock://droidcam")
         return url
 
     if not (url.startswith("http://") or url.startswith("https://") or url.startswith("rtsp://")):
@@ -38,7 +40,7 @@ def normalize_droidcam_url(url: str) -> str:
 
 class DroidCamManager:
     _instance: Optional[DroidCamManager] = None
-    _lock = threading.Lock()
+    _instance_lock = threading.Lock()
 
     def __init__(self):
         self.url = ""
@@ -47,18 +49,27 @@ class DroidCamManager:
         self.latest_frame: Optional[np.ndarray] = None
         self.latest_timestamp_ms: int = 0
         self.dropped_frames: int = 0
+        self._cached_jpeg_ts: int = 0
+        self._cached_jpeg: Optional[bytes] = None
+        self._lock = threading.Lock()
         self._stop_event = threading.Event()
         self._thread: Optional[threading.Thread] = None
-        self._cap: Optional[cv2.VideoCapture] = None
+        # Serialize connect()/stop() so two simultaneous connect requests cannot
+        # spawn two reader threads for the same camera.
+        self._lifecycle_lock = threading.RLock()
 
     @classmethod
     def get_instance(cls) -> DroidCamManager:
-        with cls._lock:
+        with cls._instance_lock:
             if cls._instance is None:
                 cls._instance = DroidCamManager()
             return cls._instance
 
     def connect(self, url: str) -> dict:
+        with self._lifecycle_lock:
+            return self._connect_unlocked(url)
+
+    def _connect_unlocked(self, url: str) -> dict:
         """Connect to stream with clean teardown of prior session and immediate state reset."""
         normalized_url = normalize_droidcam_url(url)
         if not normalized_url:
@@ -76,6 +87,8 @@ class DroidCamManager:
             self.latest_frame = None
             self.latest_timestamp_ms = 0
             self.dropped_frames = 0
+            self._cached_jpeg_ts = 0
+            self._cached_jpeg = None
 
         if self.url == "mock://droidcam":
             self.is_mock = True
@@ -137,8 +150,8 @@ class DroidCamManager:
             with urllib.request.urlopen(req, timeout=1.2) as resp:
                 if resp.status != 200:
                     return None
-                data = resp.read()
-                if len(data) <= 1000:
+                data = resp.read(5 * 1024 * 1024 + 1)
+                if len(data) <= 1000 or len(data) > 5 * 1024 * 1024:
                     return None
                 arr = np.frombuffer(data, dtype=np.uint8)
                 frame = cv2.imdecode(arr, cv2.IMREAD_COLOR)
@@ -158,21 +171,17 @@ class DroidCamManager:
 
     def _real_worker(self, url: str, stop_event: threading.Event) -> None:
         """Worker thread for continuous live capture with zero buffer lag and auto-reconnect."""
-        os.environ["OPENCV_FFMPEG_CAPTURE_OPTIONS"] = "timeout;2000000"
+        os.environ.setdefault("OPENCV_FFMPEG_CAPTURE_OPTIONS", "timeout;2000000")
 
         while not stop_event.is_set():
             cap = cv2.VideoCapture(url, cv2.CAP_FFMPEG)
             cap.set(cv2.CAP_PROP_BUFFERSIZE, 1)
-            if self._stop_event is stop_event:
-                self._cap = cap
             if stop_event.is_set():
                 cap.release()
                 break
 
             if not cap.isOpened():
                 cap.release()
-                if self._cap is cap:
-                    self._cap = None
                 with self._lock:
                     if self._stop_event is stop_event:
                         self.connected = False
@@ -210,7 +219,8 @@ class DroidCamManager:
                     break
                 if not ret or frame is None:
                     consecutive_failures += 1
-                    self.dropped_frames += 1
+                    with self._lock:
+                        self.dropped_frames += 1
                     if consecutive_failures > 25:  # ~1.2s without frames
                         with self._lock:
                             if self._stop_event is stop_event:
@@ -233,8 +243,6 @@ class DroidCamManager:
                 cap.release()
             except Exception:
                 pass
-            if self._cap is cap:
-                self._cap = None
 
             if stop_event.is_set():
                 break
@@ -268,31 +276,42 @@ class DroidCamManager:
                     self.latest_timestamp_ms = int(time.time() * 1000)
             time.sleep(0.033)  # ~30 FPS
 
-    def get_latest_jpeg(self, wait_timeout: float = 0.0, max_age_ms: int = 0) -> Optional[bytes]:
-        """Return the latest frame as JPEG bytes.
-        If wait_timeout > 0, waits up to that duration for a frame to become available.
-        """
-        # The camera worker owns network access. A preview request must not open
-        # another connection or block Django for several snapshot timeouts.
+    def get_latest_jpeg_with_ts(self, wait_timeout: float = 0.0, max_age_ms: int = 0) -> Tuple[Optional[bytes], int]:
+        """Return (jpeg_bytes, timestamp_ms), reusing the cached JPEG for identical timestamps."""
         if wait_timeout > 0 and self.latest_frame is None:
             deadline = time.time() + wait_timeout
             while time.time() < deadline:
                 with self._lock:
                     if self.latest_frame is not None:
                         break
-                time.sleep(0.05)
+                time.sleep(0.03)
 
         with self._lock:
             if self.latest_frame is None:
-                return None
-            if max_age_ms and int(time.time() * 1000) - self.latest_timestamp_ms > max_age_ms:
-                return None
+                return None, 0
+            ts = self.latest_timestamp_ms
+            if max_age_ms and int(time.time() * 1000) - ts > max_age_ms:
+                return None, 0
+            if self._cached_jpeg is not None and self._cached_jpeg_ts == ts:
+                return self._cached_jpeg, ts
             frame = self.latest_frame.copy()
         # JPEG encoding can take tens of milliseconds; never block camera capture.
         success, buffer = cv2.imencode(".jpg", frame, [cv2.IMWRITE_JPEG_QUALITY, 80])
-        if success:
-            return buffer.tobytes()
-        return None
+        if not success:
+            return None, 0
+        jpeg_bytes = buffer.tobytes()
+        with self._lock:
+            if self.latest_timestamp_ms == ts:
+                self._cached_jpeg_ts = ts
+                self._cached_jpeg = jpeg_bytes
+        return jpeg_bytes, ts
+
+    def get_latest_jpeg(self, wait_timeout: float = 0.0, max_age_ms: int = 0) -> Optional[bytes]:
+        """Return the latest frame as JPEG bytes.
+        If wait_timeout > 0, waits up to that duration for a frame to become available.
+        """
+        jpeg_bytes, _ = self.get_latest_jpeg_with_ts(wait_timeout=wait_timeout, max_age_ms=max_age_ms)
+        return jpeg_bytes
 
     def get_status(self) -> dict:
         with self._lock:
@@ -306,6 +325,10 @@ class DroidCamManager:
             }
 
     def stop(self) -> None:
+        with self._lifecycle_lock:
+            self._stop_unlocked()
+
+    def _stop_unlocked(self) -> None:
         self._stop_event.set()
         # The capture thread owns VideoCapture and releases it after read returns.
         if self._thread and self._thread.is_alive():
@@ -315,3 +338,5 @@ class DroidCamManager:
             self.connected = False
             self.latest_frame = None
             self.latest_timestamp_ms = 0
+            self._cached_jpeg_ts = 0
+            self._cached_jpeg = None

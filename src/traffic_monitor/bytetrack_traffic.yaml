@@ -1,0 +1,10 @@
+# ByteTrack chuẩn hóa cho video giao thông (MP4).
+# fuse_score: False để box conf trung bình/thấp vẫn được ghép ở vòng 1, match_thresh
+# 0.9 và track_buffer 90 để ID không vỡ khi xe bị che hoặc đi nhanh hơn FPS xử lý.
+tracker_type: bytetrack
+track_high_thresh: 0.25
+track_low_thresh: 0.1
+new_track_thresh: 0.3
+track_buffer: 90
+match_thresh: 0.9
+fuse_score: False

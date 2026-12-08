@@ -4,26 +4,50 @@ Strictly 1 CPU job at a time, mapping --output/--output-dir without --show.
 from __future__ import annotations
 
 import datetime
-import os
 import subprocess
 import sys
 import threading
-from pathlib import Path
 from typing import Optional
 
 from django.conf import settings
+from django.db import IntegrityError, close_old_connections
+from django.http import Http404
 from django.utils import timezone
 
 from ..models import TrackingJob
+from .video_service import get_safe_video_path
+
+MIN_WIDTH, MAX_WIDTH = 160, 3840
+MIN_TILE_IMGSZ, MAX_TILE_IMGSZ = 160, 1920
+VALID_ALGORITHMS = frozenset({"1", "2", "3"})
+MAX_LOG_CHARS = 20_000
 
 
 class JobManager:
     _lock = threading.Lock()
+    _state_lock = threading.Lock()
     _active_job_id: Optional[str] = None
+    _live_job_ids: set[str] = set()
 
     @classmethod
     def get_active_job_id(cls) -> Optional[str]:
         return cls._active_job_id
+
+    @classmethod
+    def reconcile_stale_jobs(cls) -> int:
+        """Mark leftover QUEUED/RUNNING DB rows from a previous server process as FAILED."""
+        with cls._state_lock:
+            live_ids = set(cls._live_job_ids)
+            if cls._active_job_id:
+                live_ids.add(cls._active_job_id)
+        stale_qs = TrackingJob.objects.filter(status__in=("QUEUED", "RUNNING"))
+        if live_ids:
+            stale_qs = stale_qs.exclude(job_id__in=live_ids)
+        return stale_qs.update(
+            status="FAILED",
+            error_text="Tác vụ bị gián đoạn khi máy chủ khởi động lại",
+            finished_at=timezone.now(),
+        )
 
     @classmethod
     def start_job(
@@ -33,25 +57,48 @@ class JobManager:
         width: int = 1280,
         tile_imgsz: int = 640,
     ) -> TrackingJob:
-        # Determine source path
-        raw_dir = settings.DATA_RAW_DIR
-        source_path = (raw_dir / os.path.basename(source_name)).resolve()
-        if not source_path.is_file() and not source_name.startswith(("http://", "https://", "rtsp://")):
-            raise FileNotFoundError(f"Source file not found: {source_name}")
+        cls.reconcile_stale_jobs()
+        algo = str(algorithm)
+        if algo not in VALID_ALGORITHMS:
+            raise ValueError("algorithm must be '1', '2', or '3'")
+        width = int(width)
+        tile_imgsz = int(tile_imgsz)
+        if not MIN_WIDTH <= width <= MAX_WIDTH:
+            raise ValueError(f"width must be between {MIN_WIDTH} and {MAX_WIDTH}")
+        if not MIN_TILE_IMGSZ <= tile_imgsz <= MAX_TILE_IMGSZ:
+            raise ValueError(f"tile_imgsz must be between {MIN_TILE_IMGSZ} and {MAX_TILE_IMGSZ}")
+        try:
+            source_path = get_safe_video_path(source_name)
+        except Http404 as exc:
+            raise FileNotFoundError(f"Source file not found: {source_name}") from exc
 
-        run_id = f"run_{datetime.datetime.now().strftime('%Y%m%d_%H%M%S_%f')[:-3]}"
-        output_dir = settings.BASE_DIR / "outputs" / "runs" / run_id
-        output_dir.mkdir(parents=True, exist_ok=True)
-
-        job = TrackingJob.objects.create(
-            job_id=run_id,
-            source_path=str(source_path if source_path.is_file() else source_name),
-            algorithm=str(algorithm),
-            width=int(width),
-            tile_imgsz=int(tile_imgsz),
-            status="QUEUED",
-            output_dir=str(output_dir),
-        )
+        job = None
+        with cls._state_lock:
+            for _ in range(5):
+                base_run_id = f"run_{datetime.datetime.now().strftime('%Y%m%d_%H%M%S_%f')[:-3]}"
+                run_id = base_run_id
+                suffix = 0
+                while TrackingJob.objects.filter(job_id=run_id).exists() or run_id in cls._live_job_ids:
+                    suffix += 1
+                    run_id = f"{base_run_id}_{suffix}"
+                output_dir = settings.BASE_DIR / "outputs" / "runs" / run_id
+                output_dir.mkdir(parents=True, exist_ok=True)
+                try:
+                    job = TrackingJob.objects.create(
+                        job_id=run_id,
+                        source_path=str(source_path),
+                        algorithm=algo,
+                        width=width,
+                        tile_imgsz=tile_imgsz,
+                        status="QUEUED",
+                        output_dir=str(output_dir),
+                    )
+                    cls._live_job_ids.add(job.job_id)
+                    break
+                except IntegrityError:
+                    continue
+        if job is None:
+            raise RuntimeError("Could not allocate a unique tracking job ID")
 
         # Launch in background worker thread
         t = threading.Thread(target=cls._run_worker, args=(job.job_id,), daemon=True)
@@ -60,6 +107,7 @@ class JobManager:
 
     @classmethod
     def _run_worker(cls, job_id: str) -> None:
+        close_old_connections()
         with cls._lock:
             cls._active_job_id = job_id
             job = TrackingJob.objects.get(job_id=job_id)
@@ -124,7 +172,7 @@ class JobManager:
                 )
                 stdout, stderr = proc.communicate()
 
-                job.log_text = stdout or ""
+                job.log_text = (stdout or "")[-MAX_LOG_CHARS:]
                 if proc.returncode == 0:
                     job.status = "DONE"
                 else:
@@ -136,4 +184,7 @@ class JobManager:
             finally:
                 job.finished_at = timezone.now()
                 job.save()
+                with cls._state_lock:
+                    cls._live_job_ids.discard(job_id)
                 cls._active_job_id = None
+                close_old_connections()

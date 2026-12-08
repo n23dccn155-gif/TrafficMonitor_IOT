@@ -11,8 +11,7 @@ class VideoCanvasPlayer {
 
     this.currentRunId = null;
     this.trackFrames = new Map(); // timestamp_ms -> frameData
-    this.maxBufferedMs = -1;
-    this.minBufferedMs = Infinity;
+    this.bufferedRanges = []; // [[fromMs, toMs], ...] merged sorted intervals
     this.isFetchingWindow = false;
     this.windowRequestId = 0;
     this.processingSize = [1280, 720];
@@ -21,6 +20,8 @@ class VideoCanvasPlayer {
     this.liveFrame = null;
     this.liveMediaSize = null;
     this.violationEvents = [];
+    this._liveDisplayBoxes = new Map();
+    this._lerpDurationMs = 120;
 
     this._bindEvents();
     this._startRenderLoop();
@@ -49,10 +50,16 @@ class VideoCanvasPlayer {
     if (this.liveMode) this._renderOverlay();
   }
 
+  setViolationEvents(events) {
+    this.violationEvents = Array.isArray(events) ? events : [];
+    if (this.liveMode) this._renderOverlay();
+  }
+
   setLiveMode(enabled) {
     this.liveMode = enabled;
     this.liveFrame = null;
     this.liveMediaSize = null;
+    this._liveDisplayBoxes.clear();
     if (enabled) this.setRun(null);
     this._renderOverlay();
   }
@@ -64,6 +71,31 @@ class VideoCanvasPlayer {
     if (this.liveMode) this._renderOverlay();
   }
 
+  _lerpBox(entry, nowMs) {
+    if (!entry || !entry.startMs || this._lerpDurationMs <= 0) return entry?.to || [0, 0, 0, 0];
+    const t = Math.min(1, Math.max(0, (nowMs - entry.startMs) / this._lerpDurationMs));
+    if (t >= 1) return entry.to;
+    return [
+      entry.from[0] + (entry.to[0] - entry.from[0]) * t,
+      entry.from[1] + (entry.to[1] - entry.from[1]) * t,
+      entry.from[2] + (entry.to[2] - entry.from[2]) * t,
+      entry.from[3] + (entry.to[3] - entry.from[3]) * t,
+    ];
+  }
+
+  _interpolatedBbox(trk, nowMs) {
+    if (!this.liveMode || trk?.track_id == null) return trk.bbox_xyxy;
+    const entry = this._liveDisplayBoxes.get(trk.track_id);
+    return entry ? this._lerpBox(entry, nowMs) : trk.bbox_xyxy;
+  }
+
+  _hasActiveLerp(nowMs = Date.now()) {
+    for (const entry of this._liveDisplayBoxes.values()) {
+      if (entry.startMs && nowMs - entry.startMs < this._lerpDurationMs) return true;
+    }
+    return false;
+  }
+
   setLiveFrame(frame) {
     if (this.liveMode && !frame && !this.liveFrame) return;
     if (this.liveMode && frame && this.liveFrame && frame.frame_index != null &&
@@ -71,7 +103,33 @@ class VideoCanvasPlayer {
         frame.segment_id === this.liveFrame.segment_id) return;
     this.liveFrame = frame;
     if (frame?.processing_size) this.processingSize = frame.processing_size;
-    if (this.liveMode) this._renderOverlay();
+    if (this.liveMode) {
+      const nowMs = Date.now();
+      const nextIds = new Set();
+      const frameW = (frame?.processing_size || this.processingSize || [640, 480])[0] || 640;
+      for (const trk of frame?.tracks || []) {
+        if (trk.track_source === "motion" || trk.track_id == null || !Array.isArray(trk.bbox_xyxy)) continue;
+        nextIds.add(trk.track_id);
+        const prev = this._liveDisplayBoxes.get(trk.track_id);
+        if (!prev) {
+          this._liveDisplayBoxes.set(trk.track_id, { from: [...trk.bbox_xyxy], to: [...trk.bbox_xyxy], startMs: 0 });
+        } else {
+          const cur = this._lerpBox(prev, nowMs);
+          const curCx = (cur[0] + cur[2]) / 2;
+          const nextCx = (trk.bbox_xyxy[0] + trk.bbox_xyxy[2]) / 2;
+          const snap = Math.abs(nextCx - curCx) > frameW * 0.4;
+          this._liveDisplayBoxes.set(trk.track_id, {
+            from: snap ? [...trk.bbox_xyxy] : cur,
+            to: [...trk.bbox_xyxy],
+            startMs: snap ? 0 : nowMs,
+          });
+        }
+      }
+      for (const tid of this._liveDisplayBoxes.keys()) {
+        if (!nextIds.has(tid)) this._liveDisplayBoxes.delete(tid);
+      }
+      this._renderOverlay();
+    }
   }
 
   _mapPoint(point, sourceSize) {
@@ -125,8 +183,7 @@ class VideoCanvasPlayer {
     this.currentRunId = runId;
     this.isFetchingWindow = false;
     this.trackFrames.clear();
-    this.minBufferedMs = Infinity;
-    this.maxBufferedMs = -1;
+    this.bufferedRanges = [];
     this.violationEvents = [];
     this._checkBufferWindow(true);
   }
@@ -154,14 +211,31 @@ class VideoCanvasPlayer {
     , null);
   }
 
+  _addBufferedRange(fromMs, toMs) {
+    const start = Math.max(0, Math.min(fromMs, toMs));
+    const end = Math.max(fromMs, toMs);
+    const merged = [];
+    for (const [a, b] of [...this.bufferedRanges, [start, end]].sort((x, y) => x[0] - y[0])) {
+      const last = merged[merged.length - 1];
+      if (!last || a > last[1]) merged.push([a, b]);
+      else last[1] = Math.max(last[1], b);
+    }
+    this.bufferedRanges = merged;
+  }
+
+  _isCovered(fromMs, toMs) {
+    return this.bufferedRanges.some(([a, b]) => a <= fromMs && toMs <= b);
+  }
+
   async _checkBufferWindow(force = false) {
     if (!this.currentRunId || this.isFetchingWindow) return;
     const runId = this.currentRunId;
     const requestId = this.windowRequestId;
     const currentMs = this.getCurrentTimestampMs();
 
-    // Fetch window if outside or near edge of buffer
-    if (force || currentMs < this.minBufferedMs || currentMs > this.maxBufferedMs - 2000) {
+    // Fetch whenever the next 2s are not already covered; this also handles
+    // seek jumps that leave a hole between two previously fetched windows.
+    if (force || !this._isCovered(currentMs, currentMs + 2000)) {
       this.isFetchingWindow = true;
       const fromMs = Math.max(0, currentMs - 2000);
       const toMs = currentMs + 8000;
@@ -169,15 +243,14 @@ class VideoCanvasPlayer {
         const res = await fetch(`/api/tracking/runs/${encodeURIComponent(runId)}/tracks/?from_ms=${fromMs}&to_ms=${toMs}`);
         const data = await res.json();
         if (runId !== this.currentRunId || requestId !== this.windowRequestId) return;
-        if (data.found && data.frames) {
-          for (const f of data.frames) {
+        if (data.found) {
+          this._addBufferedRange(fromMs, toMs);
+          for (const f of data.frames || []) {
             this.trackFrames.set(f.video_timestamp_ms, f);
             if (f.processing_size) {
               this.processingSize = f.processing_size;
             }
           }
-          this.minBufferedMs = Math.min(this.minBufferedMs, fromMs);
-          this.maxBufferedMs = Math.max(this.maxBufferedMs, toMs);
         }
       } catch (err) {
         console.error("Error fetching tracks window:", err);
@@ -189,8 +262,11 @@ class VideoCanvasPlayer {
 
   _startRenderLoop() {
     const render = () => {
-      // Live overlays change only when a new inference result arrives.
-      if (!this.liveMode) this._renderOverlay();
+      if (!this.liveMode) {
+        this._renderOverlay();
+      } else if (this.liveFrame && this._hasActiveLerp()) {
+        this._renderOverlay();
+      }
       requestAnimationFrame(render);
     };
     requestAnimationFrame(render);
@@ -253,9 +329,10 @@ class VideoCanvasPlayer {
     };
 
     // Draw tracks
+    const renderNowMs = Date.now();
     for (const trk of closestFrame.tracks || []) {
       if (this.liveMode && trk.track_source === "motion") continue;
-      const [bx1, by1, bx2, by2] = trk.bbox_xyxy;
+      const [bx1, by1, bx2, by2] = this._interpolatedBbox(trk, renderNowMs);
       const [x1, y1] = mapCoord(bx1, by1);
       const [x2, y2] = mapCoord(bx2, by2);
       const bw = x2 - x1;
@@ -286,10 +363,16 @@ class VideoCanvasPlayer {
           : `ID:${trk.track_id} ${trk.vehicle_type}`;
       }
 
-      // Draw bounding box
+      // Draw bounding box (live coasted tracks keep solid steady look at slight alpha)
+      const isCoastedLive = this.liveMode && trk.observation_kind === "prediction";
+      this.ctx.globalAlpha = isCoastedLive ? 0.88 : 1.0;
       this.ctx.strokeStyle = color;
       this.ctx.lineWidth = lineWidth;
-      if (trk.observation_kind && trk.observation_kind !== "detection") this.ctx.setLineDash([5, 4]);
+      if (!this.liveMode && trk.observation_kind && trk.observation_kind !== "detection") {
+        this.ctx.setLineDash([5, 4]);
+      } else {
+        this.ctx.setLineDash([]);
+      }
       this.ctx.strokeRect(x1, y1, bw, bh);
       this.ctx.setLineDash([]);
 
@@ -324,6 +407,7 @@ class VideoCanvasPlayer {
         this.ctx.stroke();
         this.ctx.setLineDash([]);
       }
+      this.ctx.globalAlpha = 1.0;
     }
     // A YOLO box without a ByteTrack ID is visible, but never enters the rule engine.
     for (const detection of closestFrame.yolo_detections || []) {

@@ -28,6 +28,9 @@ class TimelineGenerator:
     ) -> SignalTimeline:
         if any(t <= 0 for t in (a_green_sec, b_green_sec, yellow_sec, all_red_sec)):
             raise ValueError("All phase durations must be strictly positive (> 0)")
+        if any(int(t * 1000) < 1 for t in (a_green_sec, b_green_sec, yellow_sec, all_red_sec)):
+            # Sub-millisecond durations truncate to 0 and would loop forever.
+            raise ValueError("All phase durations must be at least 1 millisecond")
 
         changes: List[SignalChange] = []
         t_ms = 0
@@ -168,7 +171,7 @@ class FakeSerialAdapter(SignalController):
 class PySerialAdapter(SignalController):
     """Hardware serial adapter for real Arduino Uno R3 via USB COM port."""
 
-    def __init__(self, port: str = "COM3", baudrate: int = 115200, timeout: float = 1.0):
+    def __init__(self, port: str = "COM3", baudrate: int = 9600, timeout: float = 1.0):
         self.port = port
         self.baudrate = baudrate
         self.timeout = timeout
@@ -180,7 +183,8 @@ class PySerialAdapter(SignalController):
             import serial  # type: ignore
 
             self.ser = serial.Serial(self.port, self.baudrate, timeout=self.timeout)
-            time.sleep(1.5)  # Allow Arduino bootloader reset
+            time.sleep(2.0)  # Allow Arduino bootloader reset
+            self.ser.reset_input_buffer()
             return True
         except Exception:
             self.ser = None
@@ -189,17 +193,30 @@ class PySerialAdapter(SignalController):
     def is_connected(self) -> bool:
         return self.ser is not None and self.ser.is_open
 
+    def close(self) -> None:
+        """Release the COM port so another process can open it."""
+        try:
+            if self.ser is not None and self.ser.is_open:
+                self.ser.close()
+        finally:
+            self.ser = None
+
     def send_phase(self, phase: str, command_id: int) -> dict:
+        if phase not in VALID_PHASES:
+            return {"command_id": command_id, "status": "REJECTED", "error": f"Invalid phase: {phase}"}
         if not self.is_connected():
             if not self._try_connect():
                 return {"command_id": command_id, "status": "ERROR", "error": "Hardware serial not connected"}
 
         try:
-            cmd = json.dumps({"command_id": command_id, "phase": phase}) + "\n"
-            self.ser.write(cmd.encode("utf-8"))
-            line = self.ser.readline().decode("utf-8").strip()
+            # Text protocol synchronized with traffic_signal.ino: "MANUAL <PHASE>".
+            self.ser.reset_input_buffer()
+            self.ser.write(f"MANUAL {phase}\n".encode("utf-8"))
+            line = self.ser.readline().decode("utf-8", errors="replace").strip()
             if not line:
                 return {"command_id": command_id, "status": "TIMEOUT", "error": "No ACK received"}
-            return json.loads(line)
+            if not line.startswith("STATE "):
+                return {"command_id": command_id, "status": "ERROR", "error": line}
+            return {"command_id": command_id, "status": "ACK", "phase": phase, "response": line}
         except Exception as e:
             return {"command_id": command_id, "status": "ERROR", "error": str(e)}

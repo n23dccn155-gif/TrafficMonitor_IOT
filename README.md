@@ -36,7 +36,7 @@ TrafficMonitor_IoT/
 │       ├── rules/                     # Ngược chiều, Lấn phân cách, Vượt đèn đỏ
 │       ├── engine.py                  # Bộ phối hợp & khóa 1 event / lượt đi
 │       └── signal_controller.py       # Tín hiệu đèn, fake serial & PySerial
-└── tests/                             # 42 bài test backend, rule, Arduino, live
+└── tests/                             # 109 bài test Python + 10 kịch bản JS
 ```
 
 ---
@@ -85,7 +85,13 @@ Khởi tạo cơ sở dữ liệu:
 .\.venv\Scripts\python.exe -m pytest tests/ -v
 ```
 
-Nếu đã chép `vd3.mp4`: **55 passed**. Nếu chỉ dùng camera trực tiếp và chưa có video mẫu: **54 passed, 1 skipped**.
+Nếu đã chép `vd3.mp4`: **109 passed**. Nếu chỉ dùng camera trực tiếp và chưa có video mẫu: **108 passed, 1 skipped**.
+
+Kiểm thử giao diện (Node.js, không cần cài thêm gói):
+
+```powershell
+Get-ChildItem tests\*.js | ForEach-Object { node $_.FullName; if ($LASTEXITCODE -ne 0) { exit 1 } }
+```
 
 ---
 

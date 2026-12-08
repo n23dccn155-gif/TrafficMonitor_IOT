@@ -27,6 +27,7 @@ urlpatterns = [
     # DroidCam Live APIs
     path("api/live/connect/", views.live_connect_api, name="live_connect"),
     path("api/live/preview/", views.live_preview_api, name="live_preview"),
+    path("api/live/stream/", views.live_stream_api, name="live_stream"),
     path("api/live/status/", views.live_status_api, name="live_status"),
     path("api/live/processing/", views.live_processing_api, name="live_processing"),
     path("api/live/phase/", views.live_phase_api, name="live_phase"),

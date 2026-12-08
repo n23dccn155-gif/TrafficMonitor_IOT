@@ -7,20 +7,29 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import time
-from collections import defaultdict, deque
+from collections import defaultdict
 from pathlib import Path
 
 import cv2
 import numpy as np
 import supervision as sv
 import torch
+
+try:  # chạy như script (sys.path là thư mục này)
+    from track_stabilizer import TrackFilter
+except ImportError:  # import theo package (web app / test)
+    from .track_stabilizer import TrackFilter
+
+PROJECT_ROOT = Path(__file__).resolve().parents[2]
+os.environ.setdefault("YOLO_CONFIG_DIR", str(PROJECT_ROOT / "outputs" / ".ultralytics"))
+
 from ultralytics import YOLO
 
 from debug_preview import DebugPreview, ProcessingMeter
 from model_assets import ensure_official_weights
 
-PROJECT_ROOT = Path(__file__).resolve().parents[2]
 DEFAULT_WEIGHTS = "yolo11s.pt"
 VEHICLE_CLASSES = {2: "car", 3: "motorcycle", 5: "bus", 7: "truck"}
 
@@ -117,6 +126,8 @@ def run_tiled_yolo11(
         raise RuntimeError(f"Không thể mở nguồn video: {source_path}")
 
     fps = float(cap.get(cv2.CAP_PROP_FPS)) or 30.0
+    source_frames = max(0, int(cap.get(cv2.CAP_PROP_FRAME_COUNT) or 0))
+    is_live_source = str(source_path).startswith(("http://", "https://", "rtsp://"))
     orig_w = int(cap.get(cv2.CAP_PROP_FRAME_WIDTH))
     orig_h = int(cap.get(cv2.CAP_PROP_FRAME_HEIGHT))
     first_frame = None
@@ -136,14 +147,19 @@ def run_tiled_yolo11(
         cap.release()
         raise RuntimeError("Video dimensions are too small")
 
+    frame_skip = max(1, int(frame_skip))
+
     # Khi bỏ frame (frame_skip=N), tracker chỉ thấy 1/N video FPS nên
     # frame_rate của tracker phải gọi theo tốc độ frame đã qua xử lý.
+    # Buffer 90 frame (theo tốc độ frame đã xử lý) và ngưỡng ghép 0.88 giữ ID qua
+    # các đoạn xe bị che khuất; TrackFilter bên dưới nối tiếp các lần ByteTrack đổi ID.
     tracker = sv.ByteTrack(
         track_activation_threshold=0.25,
-        lost_track_buffer=50,
-        minimum_matching_threshold=0.75,
+        lost_track_buffer=90,
+        minimum_matching_threshold=0.88,
         frame_rate=max(1, int(round(fps / frame_skip))),
     )
+    stabilizer = TrackFilter(min_frames=1, smooth_points=1)
 
     preview = DebugPreview(show, "TrafficMonitor — Pipeline 1: YOLO11s Tiling + ByteTrack", snapshot_dir=str(snapshot_dir))
     meter = ProcessingMeter(fps)
@@ -152,7 +168,7 @@ def run_tiled_yolo11(
         writer = cv2.VideoWriter(
             str(output_path / "annotated.mp4"),
             cv2.VideoWriter_fourcc(*"mp4v"),
-            fps,
+            max(1.0, fps / max(1, int(frame_skip))),
             (proc_w, proc_h),
         )
         if not writer.isOpened():
@@ -162,7 +178,6 @@ def run_tiled_yolo11(
 
     jsonl_file = open(output_path / "tracks.jsonl", "w", encoding="utf-8")
 
-    trajectories = defaultdict(lambda: deque(maxlen=40))
     distinct_ids = set()
     total_observations = 0
     max_simultaneous = 0
@@ -176,8 +191,8 @@ def run_tiled_yolo11(
     )
     print("  (Phím trong cửa sổ: Space = Tạm dừng, N = 1 Frame, S = Chụp ảnh, Q/Esc = Dừng)")
 
-    frame_skip = max(1, int(frame_skip))
     physical_index = 0
+    last_timestamp_ms = 0
 
     try:
         while max_frames is None or frame_index < max_frames:
@@ -209,31 +224,45 @@ def run_tiled_yolo11(
                 # Otherwise old tracks never age out and may receive a wrong ID match.
                 tracked_dets = tracker.update_with_detections(sv.Detections.empty())
 
-            records = []
-            timestamp_ms = round(phys_no * 1000 / fps)
+            if is_live_source:
+                # Live streams have no reliable frame index clock: use wall time.
+                timestamp_ms = round((time.time() - t0) * 1000)
+            else:
+                timestamp_ms = round(phys_no * 1000 / fps)
+            last_timestamp_ms = timestamp_ms
 
+            detections = []
             if len(tracked_dets) and tracked_dets.tracker_id is not None:
                 for bx, conf_score, cid, tid in zip(
                     tracked_dets.xyxy, tracked_dets.confidence, tracked_dets.class_id, tracked_dets.tracker_id
                 ):
-                    if tid is None:
-                        continue
-                    tid = int(tid)
-                    vtype = VEHICLE_CLASSES.get(int(cid), "vehicle")
-                    gx = int((bx[0] + bx[2]) / 2)
-                    gy = int(bx[3])
-                    trajectories[tid].append([gx, gy])
-                    distinct_ids.add(tid)
-                    census[vtype] += 1
-                    records.append({
-                        "track_id": tid,
-                        "vehicle_type": vtype,
-                        "bbox_xyxy": [int(b) for b in bx],
-                        "ground_point_xy": [gx, gy],
-                        "trajectory_xy": list(trajectories[tid]),
-                        "track_quality": "confirmed",
-                        "observation_kind": "detection",
+                    x1, y1, x2, y2 = (int(b) for b in bx)
+                    detections.append({
+                        "raw_id": None if tid is None else int(tid),
+                        "vehicle_type": VEHICLE_CLASSES.get(int(cid), "vehicle"),
+                        "class_confidence": round(float(conf_score), 4),
+                        "bbox_xyxy": [x1, y1, x2, y2],
+                        "point": [(x1 + x2) // 2, y2],
                     })
+            stabilizer.next_frame()
+            # update_frame nối ID qua các lần ByteTrack đổi ID nhờ vận tốc + màu sắc.
+            states = stabilizer.update_frame(detections, timestamp_ms, frame=frame)
+            records = []
+            for detection, state in zip(detections, states):
+                if state["track_id"] is None or not state["confirmed"]:
+                    continue
+                distinct_ids.add(state["track_id"])
+                census[state["vehicle_type"]] += 1
+                records.append({
+                    "track_id": state["track_id"],
+                    "vehicle_type": state["vehicle_type"],
+                    "class_confidence": detection["class_confidence"],
+                    "bbox_xyxy": detection["bbox_xyxy"],
+                    "ground_point_xy": state["ground_point_xy"],
+                    "trajectory_xy": [list(p) for p in state["trajectory_xy"]],
+                    "track_quality": "confirmed",
+                    "observation_kind": "detection",
+                })
 
             jsonl_file.write(
                 json.dumps({
@@ -295,12 +324,15 @@ def run_tiled_yolo11(
     elapsed = max(0.001, time.time() - t0)
     summary = {
         "source": str(source_path),
+        "algorithm": "YOLO11s Tiling 2x2 + ByteTrack",
         "weights": str(model_path.resolve()),
         "device": device,
         "processed_frames": frame_index,
+        "source_frames": source_frames,
         "source_fps": fps,
         "read_frames": physical_index,
         "skipped_frames": physical_index - frame_index,
+        "processed_seconds_of_video": round(last_timestamp_ms / 1000, 3),
         "elapsed_seconds": round(elapsed, 2),
         "fps": round(frame_index / elapsed, 2),
         "processing_config": {

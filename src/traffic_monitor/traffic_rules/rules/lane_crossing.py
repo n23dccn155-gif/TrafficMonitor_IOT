@@ -16,10 +16,12 @@ class LaneEncroachmentRule(BaseRule):
         rule_run_id: str,
         buffer_distance_px: float = 8.0,
         min_consecutive_frames: int = 3,
+        max_frame_gap: int = 1,
     ):
         super().__init__("lane_encroachment", rule_run_id)
         self.buffer_distance_px = buffer_distance_px
         self.min_consecutive_frames = min_consecutive_frames
+        self.max_frame_gap = max(1, int(max_frame_gap))
 
     def evaluate(
         self,
@@ -60,7 +62,7 @@ class LaneEncroachmentRule(BaseRule):
             return None
 
         hist = self._track_history.get(key)
-        if hist is not None and frame.frame_index != hist["last_frame_index"] + 1:
+        if hist is not None and not (1 <= frame.frame_index - hist["last_frame_index"] <= self.max_frame_gap):
             self._track_history.pop(key, None)
             hist = None
         if hist is None or hist["road_key"] != current_road_key:

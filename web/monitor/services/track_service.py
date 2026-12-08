@@ -5,11 +5,14 @@ from __future__ import annotations
 
 import json
 import ntpath
+import re
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 
 from django.conf import settings
 from ..models import TrackingJob
+
+SAFE_RUN_ID_RE = re.compile(r"^[A-Za-z0-9_-]+$")
 
 
 def _run_algorithm(run_id: str, summary: dict) -> str:
@@ -57,8 +60,15 @@ def list_tracking_runs(source_name: str) -> List[Dict[str, Any]]:
 
 
 def find_run_output_dir(run_id: str) -> Optional[Path]:
-    runs_dir = settings.BASE_DIR / "outputs" / "runs"
-    target = runs_dir / run_id
+    """Resolve a run directory only when run_id is a safe name inside outputs/runs."""
+    runs_dir = (settings.BASE_DIR / "outputs" / "runs").resolve()
+    if not run_id or not SAFE_RUN_ID_RE.fullmatch(str(run_id)):
+        return None
+    target = (runs_dir / str(run_id)).resolve()
+    try:
+        target.relative_to(runs_dir)
+    except ValueError:
+        return None
     if target.is_dir():
         return target
     return None

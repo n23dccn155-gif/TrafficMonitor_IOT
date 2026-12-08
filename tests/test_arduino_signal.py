@@ -100,3 +100,70 @@ def test_serial_service_uses_uno_state_and_stops_on_disconnect(monkeypatch):
     assert service.disconnect()["connected"] is False
     assert port.commands == ["STATUS", "AUTO 5 2 5 2", "MANUAL ALL_RED"]
     assert port.is_open is False
+
+
+def test_serial_service_ready_flag_and_unplugged_disconnect(monkeypatch):
+    seen_connected_during_sleep = []
+
+    class FakeSerial:
+        is_open = True
+
+        def __init__(self, port, baudrate, timeout, write_timeout):
+            self.fail_write = False
+
+        def reset_input_buffer(self):
+            pass
+
+        def write(self, data):
+            if self.fail_write:
+                raise OSError("Cable unplugged")
+
+        def readline(self):
+            return b"STATE A_GREEN 5000 5 2 5 2 AUTO\n"
+
+        def close(self):
+            self.is_open = False
+
+    service = ArduinoSignalService()
+
+    def check_sleep(_seconds):
+        seen_connected_during_sleep.append(service.is_connected())
+
+    monkeypatch.setitem(sys.modules, "serial", SimpleNamespace(Serial=lambda *args, **kwargs: FakeSerial(*args, **kwargs)))
+    monkeypatch.setattr("monitor.services.arduino_signal_service.time.sleep", check_sleep)
+
+    service.connect("COM3")
+    assert seen_connected_during_sleep == [False]
+    assert service.is_connected() is True
+
+    service._serial.fail_write = True
+    res = service.disconnect()
+    assert res["connected"] is False
+    assert res["port"] is None
+    assert "warning" in res
+    assert service.is_connected() is False
+
+
+def test_serial_service_close_oserror_does_not_mask_write_error(monkeypatch):
+    class BrokenSerial:
+        is_open = True
+
+        def reset_input_buffer(self):
+            pass
+
+        def write(self, _data):
+            raise OSError("Cable unplugged")
+
+        def readline(self):
+            return b""
+
+        def close(self):
+            raise OSError("Close handle invalid")
+
+    service = ArduinoSignalService()
+    service._serial = BrokenSerial()
+    service._ready = True
+    with pytest.raises(OSError, match="Cable unplugged"):
+        service.command("STATUS")
+    assert service._serial is None
+    assert service.is_connected() is False

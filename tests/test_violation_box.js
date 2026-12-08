@@ -59,28 +59,49 @@ const video = {
 
 const liveImg = { naturalWidth: 640, naturalHeight: 480 };
 
+function createMockElement(tag = "div", id = null) {
+  const classes = new Set();
+  const el = {
+    id,
+    tagName: String(tag).toUpperCase(),
+    textContent: "",
+    className: "",
+    style: {},
+    children: [],
+    classList: {
+      add(name) { classes.add(name); },
+      remove(name) { classes.delete(name); },
+      toggle(name, force) {
+        const on = force === undefined ? !classes.has(name) : Boolean(force);
+        if (on) classes.add(name); else classes.delete(name);
+        return on;
+      },
+      contains(name) { return classes.has(name); },
+    },
+    appendChild(child) { el.children.push(child); return child; },
+    addEventListener() {},
+    setAttribute() {},
+    closest() { return null; },
+  };
+  Object.defineProperty(el, "innerHTML", {
+    get() { return ""; },
+    set() { el.children.length = 0; },
+  });
+  return el;
+}
+
 const domElements = new Map();
 global.document = {
   getElementById(id) {
     if (id === "mainVideo") return video;
     if (id === "overlayCanvas") return canvas;
     if (id === "liveMonitorImg") return liveImg;
-    if (!domElements.has(id)) {
-      const classes = new Set();
-      domElements.set(id, {
-        id,
-        textContent: "",
-        style: {},
-        classes,
-        classList: {
-          add(name) { classes.add(name); },
-          remove(name) { classes.delete(name); },
-        },
-      });
-    }
+    if (!domElements.has(id)) domElements.set(id, createMockElement("div", id));
     return domElements.get(id);
   },
+  createElement(tag) { return createMockElement(tag); },
   querySelectorAll() { return []; },
+  addEventListener() {},
 };
 
 global.window = { addEventListener() {} };

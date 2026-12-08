@@ -20,6 +20,10 @@ class RuleEngine:
         scene: SceneConfig,
         timeline: Optional[SignalTimeline] = None,
         rule_run_id: str = "run_default",
+        wrong_way_min_frames: int = 3,
+        wrong_way_min_displacement_px: float = 20.0,
+        lane_min_frames: int = 3,
+        max_frame_gap: int = 1,
     ):
         self.scene = scene
         self.timeline = timeline
@@ -27,15 +31,27 @@ class RuleEngine:
 
         # Instantiate 3 rules
         self.rules = [
-            WrongWayRule(rule_run_id=rule_run_id),
-            LaneEncroachmentRule(rule_run_id=rule_run_id),
+            WrongWayRule(
+                rule_run_id=rule_run_id,
+                min_displacement_px=wrong_way_min_displacement_px,
+                min_consecutive_frames=wrong_way_min_frames,
+                max_frame_gap=max_frame_gap,
+            ),
+            LaneEncroachmentRule(
+                rule_run_id=rule_run_id,
+                min_consecutive_frames=lane_min_frames,
+                max_frame_gap=max_frame_gap,
+            ),
             RedLightRule(rule_run_id=rule_run_id),
         ]
         self._emitted_event_ids = set()
         self._manual_control = False
+        self._frame_counter = 0
 
     def reset(self) -> None:
         self._emitted_event_ids.clear()
+        self._manual_control = False
+        self._frame_counter = 0
         for r in self.rules:
             r.reset()
 
@@ -47,6 +63,10 @@ class RuleEngine:
             self._manual_control = manual_control
         if manual_control:
             return []
+        self._frame_counter += 1
+        if self._frame_counter % 300 == 0:
+            for rule in self.rules:
+                rule.prune(frame.frame_index, frame.video_timestamp_ms)
         events: List[ViolationEvent] = []
         for track in frame.tracks:
             for rule in self.rules:

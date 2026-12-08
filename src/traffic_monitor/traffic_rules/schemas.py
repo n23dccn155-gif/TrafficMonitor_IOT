@@ -213,8 +213,9 @@ class SignalTimeline:
     def get_phase_at(self, timestamp_ms: int) -> str:
         if not self.changes:
             return "UNKNOWN"
-        # Find latest change at or before timestamp_ms
-        sorted_changes = sorted(self.changes, key=lambda c: c.at_video_ms)
+        # Find latest change at or before timestamp_ms. Sorting by (time, seq)
+        # keeps a deterministic order when two changes share the same millisecond.
+        sorted_changes = sorted(self.changes, key=lambda c: (c.at_video_ms, c.seq))
         current_phase = "UNKNOWN"
         for change in sorted_changes:
             if change.at_video_ms <= timestamp_ms:

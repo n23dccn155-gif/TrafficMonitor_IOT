@@ -18,11 +18,13 @@ class WrongWayRule(BaseRule):
         min_displacement_px: float = 20.0,
         min_consecutive_frames: int = 3,
         angle_threshold_deg: float = 120.0,
+        max_frame_gap: int = 1,
     ):
         super().__init__("wrong_way", rule_run_id)
         self.min_displacement_px = min_displacement_px
         self.min_consecutive_frames = min_consecutive_frames
         self.angle_threshold_deg = angle_threshold_deg
+        self.max_frame_gap = max(1, int(max_frame_gap))
 
     def evaluate(
         self,
@@ -64,9 +66,11 @@ class WrongWayRule(BaseRule):
 
         if self._track_history.get(key, {}).get("region_id") != matched_region.id:
             self._track_history.pop(key, None)
-        elif frame.frame_index != self._track_history[key].get("last_frame_index", frame.frame_index - 1) + 1:
-            # A missing detection breaks a consecutive confirmation sequence.
-            self._track_history.pop(key, None)
+        else:
+            delta_frames = frame.frame_index - self._track_history[key].get("last_frame_index", frame.frame_index - 1)
+            if not (1 <= delta_frames <= self.max_frame_gap):
+                # A missing detection gap beyond max_frame_gap breaks a consecutive confirmation sequence.
+                self._track_history.pop(key, None)
 
         # Maintain track history
         hist = self._track_history.setdefault(
@@ -89,13 +93,23 @@ class WrongWayRule(BaseRule):
         if len(hist["points"]) < 2:
             return None
 
-        # Calculate displacement vector from earliest point in region to current point
-        start_pt = hist["points"][0]
-        dx = pt[0] - start_pt[0]
-        dy = pt[1] - start_pt[1]
+        allowed_mag = math.hypot(matched_region.allowed_direction[0], matched_region.allowed_direction[1])
+        if allowed_mag < 1e-6:
+            return None
+        ax = matched_region.allowed_direction[0] / allowed_mag
+        ay = matched_region.allowed_direction[1] / allowed_mag
+
+        # Anchor at the furthest forward point along allowed_direction in the recent window
+        # so a U-turn inside the same region is evaluated from its apex instead of entry point.
+        anchor_pt = max(hist["points"], key=lambda p: p[0] * ax + p[1] * ay)
+        dx = pt[0] - anchor_pt[0]
+        dy = pt[1] - anchor_pt[1]
         dist = math.hypot(dx, dy)
 
-        if dist < self.min_displacement_px:
+        prev_pt = hist["points"][-2]
+        step_proj = (pt[0] - prev_pt[0]) * ax + (pt[1] - prev_pt[1]) * ay
+
+        if dist < self.min_displacement_px or step_proj > 1.0:
             hist["consecutive_violation_count"] = 0
             return None
 

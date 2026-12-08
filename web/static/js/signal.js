@@ -83,7 +83,7 @@ class SignalPanel {
       this._clearAllCounts();
       if (this.serverDriven) this._sendServerConfig();
       else if (this.hardwareEnabled) {
-        this.hardwareRequest({ action: "manual", phase: this.currentPhase }).catch((e) => this.showHardwareStatus(`Lỗi Arduino: ${e.message}`));
+        this.hardwareRequest({ action: "manual", phase: this._normalizeManualPhase() }).catch((e) => this.showHardwareStatus(`Lỗi Arduino: ${e.message}`));
       }
     }
   }
@@ -357,11 +357,14 @@ class SignalPanel {
     }
   }
 
+  _normalizeManualPhase() {
+    // ALL_RED is not a manual choice; an unknown phase falls back to the pause.
+    return ["UNKNOWN", "ALL_RED"].includes(this.currentPhase) ? "ALL_YELLOW" : this.currentPhase;
+  }
+
   serverConfig() {
     if (this.mode === "manual") {
-      // ALL_RED is not a manual choice; an unknown phase falls back to the pause.
-      const phase = ["UNKNOWN", "ALL_RED"].includes(this.currentPhase) ? "ALL_YELLOW" : this.currentPhase;
-      return { mode: "manual", phase };
+      return { mode: "manual", phase: this._normalizeManualPhase() };
     }
     return {
       mode: "timed", a_green: this.aGreenSec, a_yellow: this.aYellowSec,
@@ -371,8 +374,15 @@ class SignalPanel {
 
   setServerDriven(on) {
     this.serverDriven = on;
-    if (on) this.stopTimedCycle();
-    else this.warmingUp = false;
+    if (on) {
+      this.stopTimedCycle();
+      if (this.hardwareEnabled) {
+        const port = document.getElementById("arduinoPort")?.value?.trim()?.toUpperCase();
+        if (port) this.showHardwareStatus(`${port}: theo timer nhận diện`);
+      }
+    } else {
+      this.warmingUp = false;
+    }
     this._renderAllYellowButton();
   }
 
@@ -409,28 +419,43 @@ class SignalPanel {
       try { await this.hardwareRequest({ action: "disconnect" }); } catch (e) { console.warn(e); }
       this.showHardwareStatus("Mô phỏng trên web");
       if (typeof app !== "undefined" && app?.selectedSourceType === "live") {
-        this.currentPhase = "UNKNOWN";
-        this._renderBulbs();
+        // While the server owns the phases, keep showing them instead of flashing UNKNOWN.
+        if (!this.serverDriven) {
+          this.currentPhase = "UNKNOWN";
+          this._renderBulbs();
+        }
       } else this.applyTimedConfig();
       return;
     }
     const port = document.getElementById("arduinoPort")?.value?.trim()?.toUpperCase();
+    if (!port) {
+      this.showHardwareStatus("Vui lòng nhập cổng COM của Arduino (vd: COM7)");
+      return;
+    }
     const desiredMode = this.mode;
     const desiredTiming = {
       action: "auto", a_green: this.aGreenSec, a_yellow: this.aYellowSec,
       b_green: this.bGreenSec, b_yellow: this.bYellowSec,
     };
+    let connected = false;
     try {
       this.showHardwareStatus("Đang kết nối...");
       await this.hardwareRequest({ action: "connect", port });
+      connected = true;
       this.hardwareEnabled = true;
       this.stopTimedCycle();
       document.getElementById("arduinoConnectButton").textContent = "Ngắt kết nối";
       if (desiredMode === "timed") await this.hardwareRequest(desiredTiming);
-      else await this.hardwareRequest({ action: "manual", phase: this.currentPhase });
+      else await this.hardwareRequest({ action: "manual", phase: this._normalizeManualPhase() });
       this.hardwarePoll = setInterval(() => this.pollHardware(), 500);
     } catch (e) {
       this.hardwareEnabled = false;
+      clearInterval(this.hardwarePoll);
+      this.hardwarePoll = null;
+      // Release the COM port so a later retry doesn't hit a busy port.
+      if (connected) {
+        try { await this.hardwareRequest({ action: "disconnect" }); } catch (err) { console.warn(err); }
+      }
       this.showHardwareStatus(`Lỗi Arduino: ${e.message}`);
     }
   }
@@ -455,7 +480,20 @@ class SignalPanel {
       const state = await response.json();
       if (!response.ok) return;
       if (!state.connected) {
-        const usbPort = state.ports?.find((item) => /USB|Arduino/i.test(item.description));
+        const ports = state.ports || [];
+        const portListEl = document.getElementById("arduinoPortList");
+        if (portListEl && typeof document.createElement === "function") {
+          portListEl.innerHTML = "";
+          ports.forEach((item) => {
+            const opt = document.createElement("option");
+            opt.value = item.port;
+            opt.label = item.description || item.port;
+            portListEl.appendChild(opt);
+          });
+        }
+        const usbPort = ports.find((item) =>
+          !/Bluetooth/i.test(item.description || "") && /USB|Arduino|CH340|CP210|FTDI/i.test(item.description || "")
+        );
         if (usbPort) document.getElementById("arduinoPort").value = usbPort.port;
         return;
       }
@@ -469,7 +507,7 @@ class SignalPanel {
   }
 
   async pollHardware() {
-    if (!this.hardwareEnabled || this.hardwareBusy) return;
+    if (!this.hardwareEnabled || this.hardwareBusy || this.serverDriven) return;
     this.hardwareBusy = true;
     try {
       const response = await fetch("/api/arduino/signal/");
@@ -482,8 +520,10 @@ class SignalPanel {
       this.hardwarePoll = null;
       this.hardwareEnabled = false;
       this.stopTimedCycle();
-      this.currentPhase = "UNKNOWN";
-      this._renderBulbs();
+      if (!this.serverDriven) {
+        this.currentPhase = "UNKNOWN";
+        this._renderBulbs();
+      }
       this.showHardwareStatus(`Lỗi Arduino: ${e.message}`);
     } finally {
       this.hardwareBusy = false;

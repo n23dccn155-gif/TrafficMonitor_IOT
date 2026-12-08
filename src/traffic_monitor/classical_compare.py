@@ -240,7 +240,11 @@ def main() -> None:
         raise SystemExit("Video metadata is incomplete")
     width = min(args.width, source_size[0])
     height = round(source_size[1] * width / source_size[0])
-    height -= height % 2  # MP4 codecs require an even video height.
+    width -= width % 2
+    height -= height % 2  # MP4 codecs require even video dimensions.
+    if width < 2 or height < 2:
+        cap.release()
+        raise SystemExit("Video dimensions are too small")
     args.output.mkdir(parents=True, exist_ok=True)
     video_path = args.output / "comparison.mp4"
     writer = cv2.VideoWriter(

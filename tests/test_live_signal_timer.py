@@ -62,6 +62,22 @@ def test_both_yellow_can_be_selected_again():
     assert timer.advance(10000) == [] and timer.paused
 
 
+def test_late_configure_replays_due_scheduled_changes_first():
+    """A configure() arriving after several boundaries still records them."""
+    timer, timeline = make_timer()
+    timer.configure({"mode": "manual", "phase": "ALL_YELLOW"}, 12300)
+    assert [(c.at_video_ms, c.phase) for c in timeline.changes] == [
+        (0, "A_GREEN"),
+        (5000, "A_YELLOW"),
+        (7000, "B_GREEN"),
+        (11000, "B_YELLOW"),
+        (12000, "A_GREEN"),
+        (12300, "ALL_YELLOW"),
+    ]
+    assert timeline.get_phase_at(12000) == "A_GREEN"
+    assert timeline.get_phase_at(12300) == "ALL_YELLOW"
+
+
 @pytest.mark.parametrize("config", [
     None, [], {"mode": "auto"}, {"mode": "manual", "phase": "UNKNOWN"}, {"mode": "manual", "phase": "ALL_RED"},
     {**TIMED, "a_green": 2}, {**TIMED, "b_yellow": 11}, {**TIMED, "a_yellow": "3"}, {**TIMED, "b_green": True},

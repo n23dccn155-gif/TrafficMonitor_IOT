@@ -23,12 +23,18 @@ class Application {
     this.eventsManager = null;
   }
 
-  async init() {
-    // Initialize components
+  setupComponents() {
+    // Create the components synchronously so inline onclick handlers can rely on
+    // the global references even before the async init() finishes loading data.
+    if (this.player) return;
     this.player = new VideoCanvasPlayer("mainVideo", "overlayCanvas");
     this.signalPanel = new SignalPanel();
     this.editor = new RoadConventionEditor("editorCanvas");
     this.eventsManager = new ViolationEventsManager(this.player);
+  }
+
+  async init() {
+    this.setupComponents();
 
     // Recorded footage has no synchronized signal data; show only its playback time.
     if (this.player.video) {
@@ -58,7 +64,7 @@ class Application {
     [s1, s2, s3].forEach((el) => el && el.classList.remove("active", "completed"));
     if (step === 1) {
       this.signalPanel?.stopTimedCycle();
-      this.stopLivePolling();
+      this.stopLivePolling(this._keepServerDrivenOnStepReset);
       this.stopLivePreview();
       s1.classList.add("active");
     } else if (step === 2) {
@@ -68,7 +74,12 @@ class Application {
       s1.classList.add("completed");
       s2.classList.add("active");
     } else if (step === 3) {
-      if (this.signalPanel?.mode === "timed") this.signalPanel.startTimedCycle();
+      // Live mode is phase-driven by the server: startLiveProcessing() enables the
+      // timed look only after the backend acknowledges the run, so never start a
+      // local cycle here. Only MP4 replay uses the local timed cycle.
+      if (this.selectedSourceType === "mp4" && this.signalPanel?.mode === "timed") {
+        this.signalPanel.startTimedCycle();
+      }
       s1.classList.add("completed");
       s2.classList.add("completed");
       s3.classList.add("active");
@@ -105,7 +116,6 @@ class Application {
         if (this.player) this.player.resizeCanvas();
       }, 50);
 
-      const statusBadge = document.getElementById("monitoringStatusBadge");
       const rulesButton = document.getElementById("rulesRunButton");
       const trackingControl = document.getElementById("trackingControl");
       const signalContextNote = document.getElementById("signalContextNote");
@@ -117,10 +127,7 @@ class Application {
 
       if (this.selectedSourceType === "live") {
         // Live Camera Mode (DroidCam)
-        if (statusBadge) {
-          statusBadge.textContent = "Đang Giám Sát Trực Tiếp (DroidCam)";
-          statusBadge.className = "violation-badge badge-green";
-        }
+        this._setMonitoringBadge("Đang Giám Sát Trực Tiếp (DroidCam)", "green");
         if (this.player && this.player.video) {
           this.player.video.style.display = "none";
         }
@@ -137,13 +144,11 @@ class Application {
         liveImg.style.display = "block";
         this.player.setLiveMode(true);
         this.startLivePreview(liveImg);
-        this.startLivePolling();
+        // Polling starts only after startLiveProcessing() succeeds, so a failed
+        // startup is not left showing a fake "monitoring" state.
       } else {
         // MP4 Video Mode
-        if (statusBadge) {
-          statusBadge.textContent = "Đang Giám Sát Tự Động (Video)";
-          statusBadge.className = "violation-badge badge-blue";
-        }
+        this._setMonitoringBadge("Đang Giám Sát Tự Động (Video)", "blue");
         const liveImg = document.getElementById("liveMonitorImg");
         if (liveImg) liveImg.style.display = "none";
         this.stopLivePreview();
@@ -159,6 +164,13 @@ class Application {
 
       this.eventsManager.reset();
     }
+  }
+
+  _setMonitoringBadge(text, variant = "blue") {
+    const badge = document.getElementById("monitoringStatusBadge");
+    if (!badge) return;
+    badge.textContent = text;
+    badge.className = `violation-badge badge-${variant}`;
   }
 
   // --- STEP 1: SOURCE SELECTION ---
@@ -227,14 +239,34 @@ class Application {
   async ensureTrackingRun() {
     if (this.currentTrackingRunId) return;
     const source = this.currentVideo;
-    const badge = document.getElementById("monitoringStatusBadge");
-    if (badge) badge.textContent = "Đang nhận diện video bằng YOLO; có thể mất vài phút...";
-    const response = await fetch("/api/tracking/jobs/", {
-      method: "POST", headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ source, algorithm: "3", width: 1280 }),
-    });
-    const job = await response.json();
-    if (!response.ok) throw new Error(job.error || "Không tạo được tác vụ nhận diện");
+    this._setMonitoringBadge("Đang nhận diện video bằng YOLO; có thể mất vài phút...", "yellow");
+
+    // Reuse an already queued/running job for the same video instead of spawning
+    // a duplicate worker that would fork the same output directory.
+    const sourceName = (value) => String(value || "").split(/[\\/]/).pop();
+    let job = null;
+    try {
+      const jobsResponse = await fetch("/api/tracking/jobs/");
+      if (jobsResponse.ok) {
+        const jobsData = await jobsResponse.json();
+        job = (jobsData.jobs || []).find((item) =>
+          (item.status === "QUEUED" || item.status === "RUNNING")
+          && String(item.algorithm) === "3"
+          && sourceName(item.source_path) === source) || null;
+      }
+    } catch (e) {
+      console.warn("Không đọc được danh sách tác vụ nhận diện:", e);
+    }
+
+    if (!job) {
+      const response = await fetch("/api/tracking/jobs/", {
+        method: "POST", headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ source, algorithm: "3", width: 1280 }),
+      });
+      job = await response.json();
+      if (!response.ok) throw new Error(job.error || "Không tạo được tác vụ nhận diện");
+    }
+
     while (this.currentStep === 3 && this.selectedSourceType === "mp4" && this.currentVideo === source) {
       await new Promise((resolve) => setTimeout(resolve, 2000));
       const statusResponse = await fetch(`/api/tracking/jobs/${encodeURIComponent(job.job_id)}/`);
@@ -268,6 +300,7 @@ class Application {
         alert("Đã tải lên video: " + data.filename);
         await this.loadVideoList();
         this.currentVideo = data.filename;
+        this.currentTrackingRunId = null;
         const sel = document.getElementById("videoSelect");
         if (sel) sel.value = data.filename;
       } else {
@@ -275,6 +308,8 @@ class Application {
       }
     } catch (e) {
       alert("Lỗi tải file: " + e.message);
+    } finally {
+      input.value = "";
     }
   }
 
@@ -306,7 +341,11 @@ class Application {
   async confirmSourceAndProceed() {
     if (this.selectedSourceType === "mp4") {
       const sel = document.getElementById("videoSelect");
-      if (sel && sel.value) this.currentVideo = sel.value;
+      if (!sel || sel.options.length === 0 || !sel.value) {
+        alert("Chưa có video nào để giám sát. Hãy tải lên một video MP4 rồi thử lại.");
+        return;
+      }
+      this.currentVideo = sel.value;
       try {
         await this.loadTrackingRuns();
         this.setStep(2);
@@ -315,7 +354,7 @@ class Application {
       }
     } else {
       this.currentVideo = "live";
-      const btn = document.querySelector("#sourceModalOverlay .btn-primary");
+      const btn = document.getElementById("confirmSourceBtn");
       const origText = btn ? btn.textContent : "";
       if (btn) {
         btn.disabled = true;
@@ -340,41 +379,75 @@ class Application {
   }
 
   resetToSourceSelection() {
-    this.stopLivePolling();
-    if (this.selectedSourceType === "live") {
-      fetch("/api/live/processing/", { method: "DELETE" }).catch(() => {});
-    }
+    const wasLive = this.selectedSourceType === "live";
+    const shouldRestoreAuto = wasLive && Boolean(this.signalPanel?.hardwareEnabled && this.signalPanel.mode === "timed");
+    this.stopLivePolling(wasLive);
     this.stopLivePreview();
+    this._keepServerDrivenOnStepReset = wasLive;
     this.setStep(1);
+    this._keepServerDrivenOnStepReset = false;
+    if (wasLive) {
+      return fetch("/api/live/processing/", { method: "DELETE" })
+        .catch(() => {})
+        .finally(() => {
+          this.signalPanel?.setServerDriven(false);
+          if (shouldRestoreAuto && this.signalPanel?.hardwareEnabled && this.signalPanel.mode === "timed") {
+            return this.signalPanel.sendHardwareAuto().catch((e) => {
+              this.signalPanel.showHardwareStatus(`Lỗi Arduino: ${e.message}`);
+            });
+          }
+        });
+    }
+    return Promise.resolve();
   }
 
   startLivePreview(liveImg) {
     this.stopLivePreview();
     const token = this.livePreviewToken;
     let firstFrame = true;
-    const next = () => {
-      if (token !== this.livePreviewToken || this.currentStep !== 3 || this.selectedSourceType !== "live") return;
-      const frame = new Image();
-      this.liveProbe = frame;
-      frame.onload = () => {
-        if (token !== this.livePreviewToken) return;
-        this.player.setLiveMediaSize(frame.naturalWidth, frame.naturalHeight);
-        liveImg.src = frame.src;
-        liveImg.style.visibility = "visible";
-        if (firstFrame) {
-          this.player.resizeCanvas();
-          firstFrame = false;
-        }
-        this.liveInterval = setTimeout(next, 250);
+    let fallbackStarted = false;
+
+    const startPollingFallback = () => {
+      if (fallbackStarted || token !== this.livePreviewToken) return;
+      fallbackStarted = true;
+      const next = () => {
+        if (token !== this.livePreviewToken || this.currentStep !== 3 || this.selectedSourceType !== "live") return;
+        const frame = new Image();
+        this.liveProbe = frame;
+        frame.onload = () => {
+          if (token !== this.livePreviewToken) return;
+          this.player.setLiveMediaSize(frame.naturalWidth, frame.naturalHeight);
+          liveImg.src = frame.src;
+          liveImg.style.visibility = "visible";
+          if (firstFrame) {
+            this.player.resizeCanvas();
+            firstFrame = false;
+          }
+          this.liveInterval = setTimeout(next, 80);
+        };
+        frame.onerror = () => {
+          if (token !== this.livePreviewToken) return;
+          this.liveInterval = setTimeout(next, 250);
+        };
+        frame.src = `/api/live/preview/?t=${Date.now()}`;
       };
-      frame.onerror = () => {
-        if (token !== this.livePreviewToken) return;
-        // Keep the last good image visible during a transient camera error.
-        this.liveInterval = setTimeout(next, 500);
-      };
-      frame.src = `/api/live/preview/?t=${Date.now()}`;
+      next();
     };
-    next();
+
+    liveImg.onload = () => {
+      if (token !== this.livePreviewToken || fallbackStarted) return;
+      this.player.setLiveMediaSize(liveImg.naturalWidth, liveImg.naturalHeight);
+      liveImg.style.visibility = "visible";
+      if (firstFrame) {
+        this.player.resizeCanvas();
+        firstFrame = false;
+      }
+    };
+    liveImg.onerror = () => {
+      if (token !== this.livePreviewToken || this.currentStep !== 3 || this.selectedSourceType !== "live") return;
+      startPollingFallback();
+    };
+    liveImg.src = `/api/live/stream/?t=${Date.now()}`;
   }
 
   stopLivePreview() {
@@ -390,16 +463,33 @@ class Application {
     if (liveImg) {
       liveImg.onload = null;
       liveImg.onerror = null;
+      liveImg.src = "";
     }
   }
 
   // --- STEP 2: ROAD CONVENTION EDITOR ---
   async loadSamplePreset() {
+    const guideEl = document.getElementById("editorGuideText");
     try {
       const res = await fetch(`/api/scene-configs/?source_id=${encodeURIComponent(this.currentVideo)}`);
       const data = await res.json();
       if (data.scene_configs && data.scene_configs.length > 0) {
         this.editor.loadPreset(data.scene_configs[0]);
+        if (guideEl) {
+          guideEl.innerHTML = "";
+          const strong = document.createElement("strong");
+          strong.style.color = "#16a34a";
+          strong.textContent = `✓ Đã nạp quy ước đã lưu cho ${this.currentVideo}. `;
+          guideEl.appendChild(strong);
+          guideEl.appendChild(document.createTextNode("Bạn có thể chỉnh sửa thêm hoặc bấm Lưu và Chạy."));
+        }
+      } else if (guideEl) {
+        guideEl.innerHTML = "";
+        const strong = document.createElement("strong");
+        strong.style.color = "#d97706";
+        strong.textContent = `Chưa có quy ước nào được lưu cho ${this.currentVideo}. `;
+        guideEl.appendChild(strong);
+        guideEl.appendChild(document.createTextNode("Hãy tự vẽ các phần trên ảnh."));
       }
     } catch (e) {
       console.warn("Could not load sample preset:", e);
@@ -422,8 +512,7 @@ class Application {
         if (this.currentStep === 3 && this.currentTrackingRunId) await this.triggerRerunRules();
       }
     } catch (e) {
-      const badge = document.getElementById("monitoringStatusBadge");
-      if (this.currentStep === 3 && badge) badge.textContent = `Lỗi xử lý: ${e.message}`;
+      if (this.currentStep === 3) this._setMonitoringBadge(`Lỗi xử lý: ${e.message}`, "red");
       else alert("Lỗi khi lưu quy ước đường: " + e.message);
     } finally {
       this.isSaving = false;
@@ -431,8 +520,7 @@ class Application {
   }
 
   async startLiveProcessing() {
-    const badge = document.getElementById("monitoringStatusBadge");
-    if (badge) badge.textContent = "Đang khởi động nhận diện...";
+    this._setMonitoringBadge("Đang khởi động nhận diện...", "yellow");
     try {
       const res = await fetch("/api/live/processing/", {
         method: "POST",
@@ -448,57 +536,80 @@ class Application {
       this.signalPanel.setServerDriven(true);
       this.signalPanel.applyServerState(data.signal);
       this.eventsManager.loadEvents(this.currentRuleRunId);
+      this.startLivePolling();
     } catch (e) {
-      if (badge) badge.textContent = `Lỗi xử lý: ${e.message}`;
+      // Failed to start: do not pretend the run is being monitored.
+      this.currentRuleRunId = null;
+      this.signalPanel.setServerDriven(false);
+      this.stopLivePolling();
+      this._setMonitoringBadge(`Lỗi xử lý: ${e.message}`, "red");
     }
   }
 
   startLivePolling() {
-    this.stopLivePolling();
+    // Clear any previous interval only. Do NOT call stopLivePolling() here: it
+    // turns serverDriven off, which would undo the just-started server run.
+    if (this.livePollInterval) clearInterval(this.livePollInterval);
+    this.livePollInterval = null;
     let polling = false;
     let lastEventCount = null;
     const poll = async () => {
       if (this.currentStep !== 3 || this.selectedSourceType !== "live" || polling) return;
       polling = true;
+      const seqAtStart = this.signalConfigSeq || 0;
       try {
-        const [res, cameraRes] = await Promise.all([
-          fetch("/api/live/processing/"), fetch("/api/live/status/"),
-        ]);
-        if (!res.ok || !cameraRes.ok) throw new Error("Cannot read camera status");
-        const [data, cameraStatus] = await Promise.all([res.json(), cameraRes.json()]);
-        const badge = document.getElementById("monitoringStatusBadge");
+        const res = await fetch("/api/live/processing/");
+        if (!res.ok) throw new Error("Cannot read camera status");
+        const data = await res.json();
+        let cameraStatus = data.camera;
+        if (!cameraStatus) {
+          const cameraRes = await fetch("/api/live/status/");
+          if (!cameraRes.ok) throw new Error("Cannot read camera status");
+          cameraStatus = await cameraRes.json();
+        }
         if (!cameraStatus.connected || cameraStatus.frame_age_ms > 2000) {
-          if (badge) badge.textContent = "Mất khung hình camera — đang kết nối lại";
+          this._setMonitoringBadge("Mất khung hình camera — đang kết nối lại", "red");
           this.player.setLiveFrame(null);
           return;
         }
         if (data.run_id === this.currentRuleRunId) {
-          this.signalPanel.applyServerState(data.signal);
+          // A response that started before the latest manual phase send must not
+          // overwrite the newer phase the user just picked.
+          const signalIsStale = (this.signalConfigSeq || 0) !== seqAtStart
+            || (this.lastSignalSentAt && Date.now() - this.lastSignalSentAt < 1000);
+          if (!signalIsStale) this.signalPanel.applyServerState(data.signal);
           if (data.signal_warning) this.signalPanel.showHardwareStatus(data.signal_warning);
+          if (Array.isArray(data.live_violations) && data.live_violations.length) {
+            const byId = new Map((this.eventsManager?.events || []).map((ev) => [ev.event_id, ev]));
+            data.live_violations.forEach((ev) => {
+              if (!byId.has(ev.event_id)) byId.set(ev.event_id, ev);
+            });
+            this.player.setViolationEvents(Array.from(byId.values()));
+          }
           this.player.setLiveFrame(data.result_age_ms > 5000 ? null : data.frame);
-          if (badge && data.status === "RUNNING") {
+          if (data.status === "RUNNING") {
             const stats = data.frame?.detection_stats || {};
             const tracked = stats.yolo_tracks || 0;
             const detected = stats.yolo_detections || 0;
             if (data.detector_warning) {
-              badge.textContent = "Lỗi YOLO: " + data.detector_warning;
+              this._setMonitoringBadge("Lỗi YOLO: " + data.detector_warning, "red");
             } else if (data.signal?.paused) {
-              badge.textContent = `Đang nhận diện · ${tracked} xe có ID, ${detected} xe chưa có ID · tạm ngưng xử lý vi phạm`;
+              this._setMonitoringBadge(`Đang nhận diện · ${tracked} xe có ID, ${detected} xe chưa có ID · tạm ngưng xử lý vi phạm`, "yellow");
             } else if (!data.model_ready) {
-              badge.textContent = "Đang tải mô hình YOLOv8...";
+              this._setMonitoringBadge("Đang tải mô hình YOLOv8...", "yellow");
             } else if (data.result_age_ms > 5000) {
-              badge.textContent = "Nhận diện đang chậm — kiểm tra tải CPU";
+              this._setMonitoringBadge("Nhận diện đang chậm — kiểm tra tải CPU", "yellow");
             } else if (!tracked && !detected && stats.rejected_boxes > 0) {
-              badge.textContent = "YOLO nhận nhầm vùng quá lớn — hãy chỉnh góc camera";
+              this._setMonitoringBadge("YOLO nhận nhầm vùng quá lớn — hãy chỉnh góc camera", "yellow");
             } else if (!tracked && !detected) {
-              badge.textContent = "Camera có hình · YOLO chưa nhận ra ô tô hoặc xe máy";
+              this._setMonitoringBadge("Camera có hình · YOLO chưa nhận ra ô tô hoặc xe máy", "blue");
             } else {
-              badge.textContent = "Camera trực tiếp · " + tracked + " xe YOLO có ID, " + detected + " xe YOLO chưa có ID";
+              this._setMonitoringBadge("Camera trực tiếp · " + tracked + " xe YOLO có ID, " + detected + " xe YOLO chưa có ID", "green");
             }
           }
-          if (badge && data.status === "FAILED") badge.textContent = `Lỗi xử lý: ${data.error}`;
-          if (badge && data.status === "STARTING") badge.textContent = "Đang khởi động nhận diện...";
-          // Poll runs every second; reload the list only when a new violation was saved.
+          if (data.status === "FAILED") this._setMonitoringBadge(`Lỗi xử lý: ${data.error}`, "red");
+          if (data.status === "STARTING") this._setMonitoringBadge("Đang khởi động nhận diện...", "yellow");
+          // Reload full evidence cards whenever the async DB writer finishes new events.
           if (data.status === "RUNNING" && data.event_count !== lastEventCount) {
             lastEventCount = data.event_count;
             this.eventsManager.loadEvents(this.currentRuleRunId);
@@ -511,23 +622,27 @@ class Application {
       }
     };
     poll();
-    this.livePollInterval = setInterval(poll, 500);  // khung xe, đèn và vi phạm mới
+    this.livePollInterval = setInterval(poll, 120);  // 8 Hz: đồng bộ nhanh hộp xe & vi phạm mới
   }
 
-  stopLivePolling() {
+  stopLivePolling(keepServerDriven = false) {
     if (this.livePollInterval) clearInterval(this.livePollInterval);
     this.livePollInterval = null;
     this.player?.setLiveFrame(null);
-    this.signalPanel?.setServerDriven(false);
+    if (!keepServerDriven) this.signalPanel?.setServerDriven(false);
   }
 
   sendSignalConfig(config) {
+    const seq = (this.signalConfigSeq = (this.signalConfigSeq || 0) + 1);
+    this.lastSignalSentAt = Date.now();
     fetch("/api/live/phase/", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify(config),
     }).then(async (response) => {
       const data = await response.json();
+      // Ignore replies superseded by a newer send so an older phase cannot win.
+      if (seq !== this.signalConfigSeq) return;
       if (response.ok) this.signalPanel.applyServerState(data);
       else console.warn("Máy chủ chưa nhận được cấu hình đèn:", data.error || response.status);
     }).catch((e) => console.warn("Không cập nhật được tín hiệu đèn:", e));
@@ -536,13 +651,12 @@ class Application {
   // --- STEP 3: MONITORING & RULE EXECUTION ---
   async triggerRerunRules() {
     if (this.selectedSourceType === "live") return;
-    const badge = document.getElementById("monitoringStatusBadge");
     if (!this.currentTrackingRunId) {
-      if (badge) badge.textContent = "Chưa có bản nhận diện cho video này";
+      this._setMonitoringBadge("Chưa có bản nhận diện cho video này", "yellow");
       return;
     }
     try {
-      if (badge) badge.textContent = "Đang quét vi phạm...";
+      this._setMonitoringBadge("Đang quét vi phạm...", "yellow");
       const res = await fetch("/api/rules/run/", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
@@ -556,13 +670,13 @@ class Application {
       if (res.ok) {
         this.currentRuleRunId = data.rule_run_id;
         await this.eventsManager.loadEvents(this.currentRuleRunId);
-        if (badge) badge.textContent = `Đã quét xong · ${data.events_count} vi phạm (không chấm vượt đèn đỏ)`;
+        this._setMonitoringBadge(`Đã quét xong · ${data.events_count} vi phạm (không chấm vượt đèn đỏ)`, "green");
       } else {
         throw new Error(data.error || "Quét vi phạm thất bại");
       }
     } catch (e) {
       console.error("Error running rules:", e);
-      if (badge) badge.textContent = `Lỗi quét vi phạm: ${e.message}`;
+      this._setMonitoringBadge(`Lỗi quét vi phạm: ${e.message}`, "red");
     }
   }
 
@@ -571,8 +685,9 @@ class Application {
     this.currentRuleRunId = null;
     this.eventsManager.reset();
     const run = this.availableRuns?.find((item) => item.run_id === runId);
-    const badge = document.getElementById("monitoringStatusBadge");
-    if (badge && run?.algorithm === "2") badge.textContent = "MOG2 chỉ bám vật chuyển động; nhãn xe là unknown. Chọn YOLOv8n để phân loại xe.";
+    if (run?.algorithm === "2") {
+      this._setMonitoringBadge("MOG2 chỉ bám vật chuyển động; nhãn xe là unknown. Chọn YOLOv8n để phân loại xe.", "yellow");
+    }
     if (this.player) {
       this.player.setRun(this.currentTrackingRunId);
     }
@@ -588,10 +703,12 @@ let eventsManager = null;
 
 document.addEventListener("DOMContentLoaded", () => {
   app = new Application();
-  app.init().then(() => {
-    player = app.player;
-    signalPanel = app.signalPanel;
-    editor = app.editor;
-    eventsManager = app.eventsManager;
-  });
+  // Build the components and publish the globals synchronously; inline onclick
+  // handlers can fire before the network-bound init() resolves.
+  app.setupComponents();
+  player = app.player;
+  signalPanel = app.signalPanel;
+  editor = app.editor;
+  eventsManager = app.eventsManager;
+  app.init().catch((e) => console.error("Không khởi tạo được ứng dụng:", e));
 });

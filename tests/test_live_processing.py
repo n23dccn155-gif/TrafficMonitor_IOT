@@ -359,18 +359,20 @@ def test_live_vehicle_crossing_red_line_saves_current_frame_evidence(tmp_path):
                 event = ViolationEventRecord.objects.filter(
                     rule_run_id=run_id, rule_type="red_light",
                 ).first()
-                if event:
+                if event and manager.get_status()["event_count"] == 1:
                     break
                 time.sleep(0.05)
-            assert event is not None, manager.get_status()
+            status_after = manager.get_status()
+            assert event is not None, status_after
             assert event.track_id == 42
-            # Track được xét từ frame thứ 3 và điểm chân là trung bình 3 frame,
-            # nên lần cắt vạch y=260 rơi vào frame 5 (box đáy y=290).
-            assert event.bbox_xyxy == [100, 250, 150, 290]
+            # Live dùng min_frames=2 + smooth_alpha nhanh nên bắt cắt vạch y=260 ngay ở frame 4 (box đáy y=270).
+            assert event.bbox_xyxy == [100, 230, 150, 270]
             assert (tmp_path / "evidence" / f"{event.event_id}_full.jpg").is_file()
             assert (tmp_path / "evidence" / f"{event.event_id}_crop.jpg").is_file()
             assert fake_model.calls >= 4
-            assert manager.get_status()["event_count"] == 1
+            assert status_after["event_count"] == 1
+            assert any(item["event_id"] == event.event_id for item in status_after["live_violations"])
+            assert "camera" in status_after
     finally:
         manager.stop()
         camera.stop()
@@ -482,3 +484,86 @@ def test_arduino_api_rejects_manual_both_red(client):
     response = client.post("/api/arduino/signal/", data=json.dumps({"action": "manual", "phase": "ALL_RED"}),
                            content_type="application/json")
     assert response.status_code == 400
+
+
+@pytest.mark.django_db
+def test_live_phase_api_rejects_remote_and_cross_origin(client):
+    payload = json.dumps({"mode": "manual", "phase": "A_GREEN"})
+    remote = client.post(
+        "/api/live/phase/", data=payload, content_type="application/json",
+        REMOTE_ADDR="10.0.0.7",
+    )
+    assert remote.status_code == 403
+    assert remote.json()["error"] == "Control is local only"
+
+    cross_origin = client.post(
+        "/api/live/phase/", data=payload, content_type="application/json",
+        HTTP_ORIGIN="http://evil.example",
+    )
+    assert cross_origin.status_code == 403
+    assert cross_origin.json()["error"] == "Cross-origin control is forbidden"
+
+    wrong_type = client.post(
+        "/api/live/phase/", data=payload, content_type="text/plain",
+    )
+    assert wrong_type.status_code == 415
+
+
+@pytest.mark.django_db
+def test_save_event_does_not_require_reference_size_in_data_json(tmp_path):
+    """Live evidence uses the scene reference_size argument, not data_json."""
+    import numpy as np
+
+    from monitor.models import RuleRunRecord
+
+    SceneConfigRecord.objects.create(
+        scene_id="scene_no_ref", source_id="live", version=1,
+        data_json={"scene_id": "scene_no_ref", "source_id": "live", "roads": {}},
+    )
+    run = RuleRunRecord.objects.create(rule_run_id="live_no_ref_run")
+    event = SimpleNamespace(
+        event_id="ev_no_ref", event_timestamp_ms=1000, track_id=5,
+        bbox_xyxy=[10, 10, 50, 50], rule_type="red_light", segment_id="seg0",
+        vehicle_type="car", scene_config_version=1, signal_source="timer", reason="test",
+    )
+    frame = np.zeros((240, 320, 3), dtype=np.uint8)
+    with override_settings(MEDIA_ROOT=tmp_path):
+        created = LiveProcessingManager._save_event(event, frame, run, None)
+    assert created is True
+    assert ViolationEventRecord.objects.filter(event_id="ev_no_ref").exists()
+
+
+def test_droidcam_rejects_invalid_mock_scheme():
+    camera = DroidCamManager()
+    with pytest.raises(ValueError):
+        camera.connect("mock://unknown")
+
+
+def test_live_get_status_advances_timer_directly():
+    manager = LiveProcessingManager()
+    manager.status = "RUNNING"
+    manager._start_monotonic_ms = int(time.monotonic() * 1000) - 6000
+    manager.timeline = SignalTimeline(timeline_id="t_adv", version=1, video_id="live", mode="live", changes=[])
+    manager.signal_timer = LiveSignalTimer(
+        manager.timeline,
+        {"mode": "timed", "a_green": 5, "a_yellow": 2, "b_green": 5, "b_yellow": 2},
+        now_ms=0,
+    )
+    status = manager.get_status()
+    assert status["phase"] == "A_YELLOW"
+    assert status["signal"]["phase"] == "A_YELLOW"
+
+
+@pytest.mark.django_db
+def test_live_stream_api_yields_mjpeg_frames(client):
+    camera = DroidCamManager.get_instance()
+    camera.connect("mock://droidcam")
+    try:
+        response = client.get("/api/live/stream/")
+        assert response.status_code == 200
+        assert response["Content-Type"].startswith("multipart/x-mixed-replace")
+        first_chunk = next(response.streaming_content)
+        assert b"--frame\r\nContent-Type: image/jpeg" in first_chunk
+        response.close()
+    finally:
+        camera.stop()

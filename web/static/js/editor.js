@@ -16,7 +16,16 @@ class RoadConventionEditor {
     this.snapshotMs = 0;
 
     // Working geometry layers
-    this.geometry = {
+    this.geometry = this._defaultGeometry();
+
+    this.activeDrawingPoints = [];
+    if (this.canvas) {
+      this._bindEvents();
+    }
+  }
+
+  _defaultGeometry() {
+    return {
       roads: {
         A: {
           name: "Đường A",
@@ -49,11 +58,40 @@ class RoadConventionEditor {
       },
       intersection_polygon: [],
     };
+  }
 
-    this.activeDrawingPoints = [];
-    if (this.canvas) {
-      this._bindEvents();
+  _normalizeGeometry(raw) {
+    const fallback = this._defaultGeometry();
+    const data = raw && typeof raw === "object" ? raw : {};
+    const rawRoads = data.roads && typeof data.roads === "object" ? data.roads : {};
+    const roads = {};
+    for (const key of ["A", "B"]) {
+      const defRoad = fallback.roads[key];
+      const srcRoad = rawRoads[key] && typeof rawRoads[key] === "object" ? rawRoads[key] : {};
+      const stopLines = Array.isArray(srcRoad.stop_lines) && srcRoad.stop_lines.length
+        ? srcRoad.stop_lines.map((s, idx) => ({
+            id: s?.id || defRoad.stop_lines[idx]?.id || `stop_${key}${idx + 1}`,
+            direction_region_id: s?.direction_region_id || defRoad.stop_lines[idx]?.direction_region_id || `${key}${idx + 1}`,
+            line: Array.isArray(s?.line) ? s.line : [],
+          }))
+        : defRoad.stop_lines;
+      while (stopLines.length < 2) {
+        stopLines.push(defRoad.stop_lines[stopLines.length]);
+      }
+      roads[key] = {
+        ...defRoad,
+        ...srcRoad,
+        road_polygon: Array.isArray(srcRoad.road_polygon) ? srcRoad.road_polygon : [],
+        center_boundary: Array.isArray(srcRoad.center_boundary) ? srcRoad.center_boundary : [],
+        direction_regions: Array.isArray(srcRoad.direction_regions) ? srcRoad.direction_regions : defRoad.direction_regions,
+        stop_lines: stopLines,
+      };
     }
+    return {
+      ...data,
+      roads,
+      intersection_polygon: Array.isArray(data.intersection_polygon) ? data.intersection_polygon : [],
+    };
   }
 
   _bindEvents() {
@@ -128,7 +166,12 @@ class RoadConventionEditor {
     const source = this.currentVideoFilename;
     const requestId = this.snapshotRequestId = (this.snapshotRequestId || 0) + 1;
     if (guideEl) {
-      guideEl.innerHTML = `<span style="color:#2563eb; font-weight:700;">📸 Đang lấy khung hình mới nhất từ ${this.currentVideoFilename}...</span>`;
+      guideEl.innerHTML = "";
+      const span = document.createElement("span");
+      span.style.color = "#2563eb";
+      span.style.fontWeight = "700";
+      span.textContent = `📸 Đang lấy khung hình mới nhất từ ${this.currentVideoFilename}...`;
+      guideEl.appendChild(span);
     }
 
     const img = new Image();
@@ -137,8 +180,12 @@ class RoadConventionEditor {
 
     img.onload = () => {
       if (requestId !== this.snapshotRequestId || source !== this.currentVideoFilename) return;
+      const oldSize = [...(this.referenceSize || [0, 0])];
+      const newSize = [img.naturalWidth || 1912, img.naturalHeight || 906];
+      this._scaleGeometry(oldSize, newSize);
       this.snapshotImage = img;
-      this.referenceSize = [img.naturalWidth || 1912, img.naturalHeight || 906];
+      this.referenceSize = newSize;
+      this._recomputeDerivedGeometry();
       this.resizeCanvas();
       this.render();
       this.updateGuide();
@@ -167,39 +214,7 @@ class RoadConventionEditor {
 
   clearAll() {
     this.currentTool = "road_A";
-    this.geometry = {
-      roads: {
-        A: {
-          name: "Đường A",
-          signal_group: "A",
-          road_polygon: [],
-          center_boundary: [],
-          direction_regions: [
-            { id: "A1", name: "A1 (Xuống)", polygon: [], allowed_direction: [0, 1] },
-            { id: "A2", name: "A2 (Lên)", polygon: [], allowed_direction: [0, -1] },
-          ],
-          stop_lines: [
-            { id: "stop_A1", direction_region_id: "A1", line: [] },
-            { id: "stop_A2", direction_region_id: "A2", line: [] },
-          ],
-        },
-        B: {
-          name: "Đường B",
-          signal_group: "B",
-          road_polygon: [],
-          center_boundary: [],
-          direction_regions: [
-            { id: "B1", name: "B1 (Sang phải)", polygon: [], allowed_direction: [1, 0] },
-            { id: "B2", name: "B2 (Sang trái)", polygon: [], allowed_direction: [-1, 0] },
-          ],
-          stop_lines: [
-            { id: "stop_B1", direction_region_id: "B1", line: [] },
-            { id: "stop_B2", direction_region_id: "B2", line: [] },
-          ],
-        },
-      },
-      intersection_polygon: [],
-    };
+    this.geometry = this._defaultGeometry();
     this.activeDrawingPoints = [];
     document.querySelectorAll(".editor-toolbar-row1 .tool-btn").forEach((btn) => {
       btn.classList.toggle("active", btn.getAttribute("data-tool") === "road_A");
@@ -209,30 +224,98 @@ class RoadConventionEditor {
     this.render();
   }
 
+  _scaleGeometry(fromSize, toSize) {
+    const [fw, fh] = fromSize || [];
+    const [tw, th] = toSize || [];
+    if (!fw || !fh || !tw || !th || (fw === tw && fh === th)) return;
+    const sx = tw / fw;
+    const sy = th / fh;
+    const scalePts = (pts) => (Array.isArray(pts) ? pts.map((p) => [Math.round(p[0] * sx), Math.round(p[1] * sy)]) : pts);
+    for (const road of Object.values(this.geometry?.roads || {})) {
+      road.road_polygon = scalePts(road.road_polygon);
+      road.center_boundary = scalePts(road.center_boundary);
+      const isLegacy = !(road.road_polygon || []).length;
+      for (const region of road.direction_regions || []) {
+        region.polygon = scalePts(region.polygon);
+        if (isLegacy && sx !== sy && Array.isArray(region.allowed_direction) && region.allowed_direction.length >= 2) {
+          const ndx = region.allowed_direction[0] * sx;
+          const ndy = region.allowed_direction[1] * sy;
+          const mag = Math.hypot(ndx, ndy);
+          if (mag > 1e-6) {
+            region.allowed_direction = [ndx / mag, ndy / mag];
+          }
+        }
+      }
+      for (const stop of road.stop_lines || []) {
+        stop.line = scalePts(stop.line);
+      }
+    }
+    if (this.geometry?.intersection_polygon) {
+      this.geometry.intersection_polygon = scalePts(this.geometry.intersection_polygon);
+    }
+    if (this.activeDrawingPoints?.length) {
+      this.activeDrawingPoints = scalePts(this.activeDrawingPoints);
+    }
+  }
+
   loadPreset(presetData) {
     if (!presetData) return;
-    this.geometry = JSON.parse(JSON.stringify(presetData));
-    this._recomputeDerivedGeometry();
-    if (presetData.reference_size) {
-      this.referenceSize = presetData.reference_size;
+    this.geometry = this._normalizeGeometry(JSON.parse(JSON.stringify(presetData)));
+    if (this.snapshotImage && presetData.reference_size) {
+      this._scaleGeometry(presetData.reference_size, this.referenceSize);
+    } else if (presetData.reference_size) {
+      this.referenceSize = [...presetData.reference_size];
     }
+    this._recomputeDerivedGeometry();
     this.activeDrawingPoints = [];
     this.updateToolButtonsState();
     this.updateGuide();
     this.render();
   }
 
-  _handleCanvasClick(e) {
-    const rect = this.canvas.getBoundingClientRect();
-    const clickX = e.clientX - rect.left;
-    const clickY = e.clientY - rect.top;
+  /**
+   * Rect (in canvas internal pixels) where the snapshot is drawn with a
+   * "contain" fit: preserves aspect ratio and letterboxes/pillarboxes the rest.
+   */
+  _imageDrawRect() {
+    const width = this.canvas ? this.canvas.width : 0;
+    const height = this.canvas ? this.canvas.height : 0;
+    const refW = this.referenceSize?.[0] || 0;
+    const refH = this.referenceSize?.[1] || 0;
+    if (!width || !height || !refW || !refH) {
+      return { x: 0, y: 0, width, height };
+    }
+    const scale = Math.min(width / refW, height / refH);
+    const drawW = refW * scale;
+    const drawH = refH * scale;
+    return { x: (width - drawW) / 2, y: (height - drawH) / 2, width: drawW, height: drawH };
+  }
 
-    // Convert from canvas display coordinates to reference image coordinates
-    const refX = Math.round((clickX / this.canvas.width) * this.referenceSize[0]);
-    const refY = Math.round((clickY / this.canvas.height) * this.referenceSize[1]);
+  _handleCanvasClick(e) {
+    if (!this.canvas) return;
+    const rect = this.canvas.getBoundingClientRect();
+    const draw = this._imageDrawRect();
+    if (!draw.width || !draw.height || !rect.width || !rect.height) return;
+
+    // Canvas is displayed at rect.width/rect.height but its internal buffer is
+    // canvas.width/height; map the cursor through the same contain-fit rect used
+    // by render() so clicks land exactly on the drawn reference image.
+    const dispScaleX = rect.width / this.canvas.width;
+    const dispScaleY = rect.height / this.canvas.height;
+    const imgLeft = rect.left + draw.x * dispScaleX;
+    const imgTop = rect.top + draw.y * dispScaleY;
+    const imgWidth = draw.width * dispScaleX;
+    const imgHeight = draw.height * dispScaleY;
+
+    const refX = Math.round(((e.clientX - imgLeft) / imgWidth) * this.referenceSize[0]);
+    const refY = Math.round(((e.clientY - imgTop) / imgHeight) * this.referenceSize[1]);
+
+    // Clamp within the reference image bounds (clicks on the letterbox map to the edge).
+    const clampedX = Math.max(0, Math.min(this.referenceSize[0], refX));
+    const clampedY = Math.max(0, Math.min(this.referenceSize[1], refY));
 
     // Add point freely without auto-closing
-    this.activeDrawingPoints.push([refX, refY]);
+    this.activeDrawingPoints.push([clampedX, clampedY]);
 
     this.updateGuide();
     this.render();
@@ -368,20 +451,21 @@ class RoadConventionEditor {
     const { width, height } = this.canvas;
     this.ctx.clearRect(0, 0, width, height);
 
-    // 1. Draw snapshot background
+    // 1. Draw snapshot background (contain-fit; fill the letterbox bars dark)
+    const drawRect = this._imageDrawRect();
+    this.ctx.fillStyle = "#0f172a";
+    this.ctx.fillRect(0, 0, width, height);
     if (this.snapshotImage) {
-      this.ctx.drawImage(this.snapshotImage, 0, 0, width, height);
+      this.ctx.drawImage(this.snapshotImage, drawRect.x, drawRect.y, drawRect.width, drawRect.height);
     } else {
-      this.ctx.fillStyle = "#1e293b";
-      this.ctx.fillRect(0, 0, width, height);
       this.ctx.fillStyle = "#94a3b8";
       this.ctx.font = "14px sans-serif";
       this.ctx.fillText("Đang tải khung hình đầu tiên của video...", 20, 30);
     }
 
     const toCanvas = (pt) => [
-      (pt[0] / this.referenceSize[0]) * width,
-      (pt[1] / this.referenceSize[1]) * height,
+      drawRect.x + (pt[0] / this.referenceSize[0]) * drawRect.width,
+      drawRect.y + (pt[1] / this.referenceSize[1]) * drawRect.height,
     ];
 
     // Helper to draw polygon

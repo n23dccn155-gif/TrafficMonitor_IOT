@@ -38,13 +38,16 @@ def main() -> None:
             raise SystemExit(f"FPS mismatch: {fps_values}")
         source_width = int(captures[0].get(cv2.CAP_PROP_FRAME_WIDTH))
         source_height = int(captures[0].get(cv2.CAP_PROP_FRAME_HEIGHT))
-        panel_height = round(source_height * args.panel_width / source_width)
+        panel_width = args.panel_width - (args.panel_width % 2)
+        panel_height = round(source_height * panel_width / source_width)
         panel_height -= panel_height % 2
+        if panel_width < 2 or panel_height < 2:
+            raise SystemExit("Panel dimensions are too small")
         header_height = 38
         args.output.parent.mkdir(parents=True, exist_ok=True)
         writer = cv2.VideoWriter(
             str(args.output), cv2.VideoWriter_fourcc(*"mp4v"), fps_values[0],
-            (args.panel_width * 3, panel_height + header_height),
+            (panel_width * 3, panel_height + header_height),
         )
         if not writer.isOpened():
             raise SystemExit(f"Could not create output: {args.output}")
@@ -57,7 +60,7 @@ def main() -> None:
                     break
                 panels = []
                 for label, (_, frame) in zip(labels, decoded):
-                    panel = cv2.resize(frame, (args.panel_width, panel_height))
+                    panel = cv2.resize(frame, (panel_width, panel_height))
                     header = cv2.copyMakeBorder(
                         panel, header_height, 0, 0, 0, cv2.BORDER_CONSTANT, value=(0, 0, 0)
                     )

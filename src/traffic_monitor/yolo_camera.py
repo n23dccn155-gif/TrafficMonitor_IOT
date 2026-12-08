@@ -6,11 +6,15 @@ import argparse
 import json
 import os
 import time
-from collections import defaultdict, deque
 from pathlib import Path
 
 import cv2
 import torch
+
+try:  # chạy như script (sys.path là thư mục này)
+    from track_stabilizer import TrackFilter
+except ImportError:  # import theo package (web app / test)
+    from .track_stabilizer import TrackFilter
 
 from debug_preview import DebugPreview, ProcessingMeter
 from model_assets import ensure_official_weights
@@ -18,6 +22,7 @@ from model_assets import ensure_official_weights
 
 PROJECT_ROOT = Path(__file__).resolve().parents[2]
 DEFAULT_WEIGHTS = "yolov8n.pt"
+TRACKER_CONFIG = str(Path(__file__).with_name("bytetrack_traffic.yaml"))
 os.environ.setdefault("YOLO_CONFIG_DIR", str(PROJECT_ROOT / "outputs" / ".ultralytics"))
 
 
@@ -91,7 +96,7 @@ def main() -> None:
         snapshot_dir=str(args.output / "snapshots"),
     )
     meter = ProcessingMeter(fps)
-    history: dict[int, deque[tuple[int, int]]] = defaultdict(lambda: deque(maxlen=60))
+    stabilizer = TrackFilter(min_frames=2, smooth_points=1)
     distinct_ids: set[int] = set()
     max_simultaneous = 0
     total_observations = 0
@@ -109,39 +114,53 @@ def main() -> None:
                 if not ok:
                     break
                 frame = cv2.resize(source_frame, (width, height))
+                # conf thấp để ByteTrack có box cho vòng ghép thứ hai; track mới vẫn
+                # chỉ được tạo khi vượt new_track_thresh trong yaml.
+                detect_conf = min(args.confidence, 0.1)
                 result = model.track(
                     frame,
                     persist=True,
-                    tracker="bytetrack.yaml",
+                    tracker=TRACKER_CONFIG,
                     classes=[2, 3, 5, 7],
-                    conf=args.confidence,
+                    conf=detect_conf,
                     imgsz=width,
+                    agnostic_nms=True,
                     device=device,
                     verbose=False,
                 )[0]
-                records = []
-                boxes = result.boxes
-                if boxes is not None and boxes.id is not None:
-                    for box in boxes:
-                        if box.id is None:
-                            continue
-                        track_id = int(box.id.item())
-                        x1, y1, x2, y2 = [int(round(v)) for v in box.xyxy[0].tolist()]
-                        px, py = (x1 + x2) // 2, y2
-                        history[track_id].append((px, py))
-                        records.append(
-                            {
-                                "track_id": track_id,
-                                "vehicle_type": result.names[int(box.cls.item())],
-                                "class_confidence": round(float(box.conf.item()), 4),
-                                "bbox_xyxy": [x1, y1, x2, y2],
-                                "ground_point_xy": [px, py],
-                                "trajectory_xy": [list(p) for p in history[track_id]],
-                                "track_quality": "confirmed",
-                                "observation_kind": "detection",
-                            }
-                        )
                 timestamp_ms = round((time.perf_counter() - started) * 1000) if is_live else round(frame_index * 1000 / fps)
+                detections = []
+                boxes = result.boxes
+                if boxes is not None:
+                    for box in boxes:
+                        x1, y1, x2, y2 = [int(round(v)) for v in box.xyxy[0].tolist()]
+                        detections.append({
+                            "raw_id": None if box.id is None else int(box.id.item()),
+                            "vehicle_type": result.names[int(box.cls.item())],
+                            "class_confidence": round(float(box.conf.item()), 4),
+                            "bbox_xyxy": [x1, y1, x2, y2],
+                            "point": [(x1 + x2) // 2, y2],
+                        })
+                stabilizer.next_frame()
+                # update_frame nối ID qua các đoạn bị che khuất / cắt ngang và giữ
+                # nguyên track_id khi ByteTrack tạo ID mới cho cùng một xe.
+                states = stabilizer.update_frame(detections, timestamp_ms, frame=frame)
+                records = []
+                for detection, state in zip(detections, states):
+                    if state["track_id"] is None or not state["confirmed"]:
+                        continue
+                    records.append(
+                        {
+                            "track_id": state["track_id"],
+                            "vehicle_type": state["vehicle_type"],
+                            "class_confidence": detection["class_confidence"],
+                            "bbox_xyxy": detection["bbox_xyxy"],
+                            "ground_point_xy": state["ground_point_xy"],
+                            "trajectory_xy": [list(p) for p in state["trajectory_xy"]],
+                            "track_quality": "confirmed",
+                            "observation_kind": "detection",
+                        }
+                    )
                 sink.write(
                     json.dumps(
                         {
@@ -216,6 +235,7 @@ def main() -> None:
         "max_simultaneous_confirmed_tracks": max_simultaneous,
         "total_confirmed_observations": total_observations,
         "confidence_threshold": args.confidence,
+        "detect_confidence_threshold": min(args.confidence, 0.1),
     }
     (args.output / "summary.json").write_text(
         json.dumps(summary, ensure_ascii=False, indent=2), encoding="utf-8"

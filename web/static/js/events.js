@@ -39,6 +39,11 @@ class ViolationEventsManager {
       this.latestImg.title = "Bấm để xem ảnh phóng to cực đại";
       this.latestImg.onclick = () => this.openLightbox();
     }
+    if (typeof document !== "undefined" && typeof document.addEventListener === "function") {
+      document.addEventListener("keydown", (e) => {
+        if (e.key === "Escape") this.closeLightbox();
+      });
+    }
   }
 
   async loadEvents(ruleRunId = null) {
@@ -53,22 +58,28 @@ class ViolationEventsManager {
       this.events = data.events || [];
       // A new violation takes over the card; otherwise keep the one the user picked.
       if (this.events[0]?.event_id !== previousNewest) this.activeEventId = null;
-      if (this.player) {
-        this.player.violationEvents = this.events;
-      }
+      this._syncPlayerEvents();
       this.render();
     } catch (err) {
       console.error("Error loading events:", err);
     }
   }
 
+  _syncPlayerEvents() {
+    if (this.player?.setViolationEvents) {
+      this.player.setViolationEvents(this.events);
+    } else if (this.player) {
+      // Older mock players in tests only expose the property.
+      this.player.violationEvents = this.events;
+    }
+  }
+
   reset() {
     this.requestId++;
     this.events = [];
-    if (this.player) {
-      this.player.violationEvents = [];
-    }
+    this._syncPlayerEvents();
     this.activeEventId = null;
+    this.lightboxEventId = null;
     this.render();
   }
 
@@ -89,7 +100,14 @@ class ViolationEventsManager {
       if (this.reasonEl) this.reasonEl.textContent = "Hệ thống đang quan sát luồng giao thông...";
 
       if (this.historyList) {
-        this.historyList.innerHTML = `<div style="text-align:center; padding:1.5rem 0.5rem; color:var(--text-light); font-size:0.75rem;">Chưa có vi phạm nào trong danh sách.</div>`;
+        this.historyList.innerHTML = "";
+        const empty = document.createElement("div");
+        empty.style.textAlign = "center";
+        empty.style.padding = "1.5rem 0.5rem";
+        empty.style.color = "var(--text-light)";
+        empty.style.fontSize = "0.75rem";
+        empty.textContent = "Chưa có vi phạm nào trong danh sách.";
+        this.historyList.appendChild(empty);
       }
       return;
     }
@@ -113,13 +131,44 @@ class ViolationEventsManager {
         }
         const ruleName = violationRuleLabel(ev.rule_type);
 
-        item.innerHTML = `
-          <div style="display:flex; align-items:center; gap:8px;">
-            <span class="violation-badge ${badgeClass}" style="font-size:0.68rem; padding:1px 4px;">${ruleName}</span>
-            <span style="font-weight:700;">#${ev.track_id}</span>
-          </div>
-          <span style="color:var(--text-muted); font-size:0.72rem;">${(ev.event_timestamp_ms / 1000).toFixed(1)}s</span>
-        `;
+        const topRow = document.createElement("div");
+        topRow.style.display = "flex";
+        topRow.style.alignItems = "center";
+        topRow.style.gap = "8px";
+
+        const badge = document.createElement("span");
+        badge.className = `violation-badge ${badgeClass}`;
+        badge.style.fontSize = "0.68rem";
+        badge.style.padding = "1px 4px";
+        badge.textContent = ruleName;
+
+        const trackId = document.createElement("span");
+        trackId.style.fontWeight = "700";
+        trackId.textContent = `#${ev.track_id}`;
+
+        topRow.appendChild(badge);
+        topRow.appendChild(trackId);
+
+        const metaRow = document.createElement("div");
+        metaRow.style.display = "flex";
+        metaRow.style.alignItems = "center";
+        metaRow.style.gap = "6px";
+
+        const time = document.createElement("span");
+        time.style.color = "var(--text-muted)";
+        time.style.fontSize = "0.72rem";
+        time.textContent = `${(ev.event_timestamp_ms / 1000).toFixed(1)}s`;
+
+        const review = this._reviewInfo(ev.review_status);
+        const reviewBadge = document.createElement("span");
+        reviewBadge.className = `violation-badge review-badge ${review.cls}`;
+        reviewBadge.textContent = review.label;
+
+        metaRow.appendChild(time);
+        metaRow.appendChild(reviewBadge);
+
+        item.appendChild(topRow);
+        item.appendChild(metaRow);
 
         item.addEventListener("click", () => {
           this.activeEventId = ev.event_id;
@@ -135,6 +184,12 @@ class ViolationEventsManager {
         this.historyList.appendChild(item);
       });
     }
+  }
+
+  _reviewInfo(status) {
+    if (status === "confirmed") return { label: "Đã xác nhận", cls: "badge-green" };
+    if (status === "dismissed") return { label: "Đã bác bỏ", cls: "badge-red" };
+    return { label: "Chờ duyệt", cls: "badge-yellow" };
   }
 
   displayViolationInCard(ev) {
@@ -184,15 +239,111 @@ class ViolationEventsManager {
     if (!ev) return;
     const modal = document.getElementById("evidenceLightboxModal");
     const img = document.getElementById("lightboxImg");
+    if (!modal || !img) return;
+    this.lightboxEventId = ev.event_id;
+    this.lightboxView = "full";
+    this._renderLightbox(ev);
+    modal.classList.add("active");
+  }
+
+  setLightboxView(view) {
+    this.lightboxView = view === "crop" ? "crop" : "full";
+    const ev = this.events.find((e) => e.event_id === this.lightboxEventId);
+    if (ev) this._renderLightbox(ev);
+  }
+
+  _renderLightbox(ev) {
+    const img = document.getElementById("lightboxImg");
     const title = document.getElementById("lightboxTitle");
     const details = document.getElementById("lightboxDetails");
+    if (!img) return;
 
-    if (modal && img) {
-      const imgSrc = ev.crop_image_path || ev.full_image_path || "";
+    // Default to the panoramic image so the Vietnamese label is readable.
+    const imgSrc = this.lightboxView === "crop"
+      ? (ev.crop_image_path || ev.full_image_path || "")
+      : (ev.full_image_path || ev.crop_image_path || "");
+    if (imgSrc) {
       img.src = imgSrc;
-      if (title) title.textContent = `Bằng Chứng: #${ev.track_id} - ${ev.rule_type.toUpperCase()} @ ${(ev.event_timestamp_ms / 1000).toFixed(1)}s`;
-      if (details) details.innerHTML = `<strong>Lý do:</strong> ${ev.reason} &nbsp;|&nbsp; <strong>Loại xe:</strong> ${ev.vehicle_type || "Ô tô"} &nbsp;|&nbsp; <a href="${imgSrc}" download="${ev.event_id}.jpg" class="btn-primary" style="padding:2px 8px; font-size:0.75rem; text-decoration:none; display:inline-block; margin-left:8px;">📥 Tải Ảnh</a>`;
-      modal.classList.add("active");
+      img.style.display = "block";
+    } else {
+      img.src = "";
+      img.style.display = "none";
+    }
+
+    if (title) {
+      const ruleText = violationRuleLabel(ev.rule_type || "");
+      title.textContent = `Bằng Chứng: #${ev.track_id} - ${ruleText} @ ${(ev.event_timestamp_ms / 1000).toFixed(1)}s`;
+    }
+
+    const fullBtn = document.getElementById("lightboxFullBtn");
+    const cropBtn = document.getElementById("lightboxCropBtn");
+    if (fullBtn && fullBtn.classList) {
+      fullBtn.classList.toggle("active", this.lightboxView !== "crop");
+    }
+    if (cropBtn && cropBtn.classList) {
+      cropBtn.classList.toggle("active", this.lightboxView === "crop");
+    }
+
+    if (details) {
+      details.innerHTML = "";
+      const reason = document.createElement("span");
+      reason.textContent = ev.reason || "Phát hiện vi phạm quy chuẩn giao thông ngã tư.";
+
+      const vehicle = document.createElement("span");
+      vehicle.textContent = ` | Loại xe: ${ev.vehicle_type || "Ô tô"}`;
+
+      const review = this._reviewInfo(ev.review_status);
+      const statusBadge = document.createElement("span");
+      statusBadge.className = `violation-badge review-badge ${review.cls}`;
+      statusBadge.textContent = review.label;
+
+      details.appendChild(reason);
+      details.appendChild(vehicle);
+      details.appendChild(statusBadge);
+      if (imgSrc) {
+        const download = document.createElement("a");
+        download.href = imgSrc;
+        download.download = `${ev.event_id}.jpg`;
+        download.className = "btn-primary lightbox-download";
+        download.textContent = "📥 Tải Ảnh";
+        details.appendChild(download);
+      }
+    }
+
+    for (const [id, status] of [
+      ["lightboxConfirmBtn", "confirmed"],
+      ["lightboxDismissBtn", "dismissed"],
+      ["lightboxPendingBtn", "pending"],
+    ]) {
+      const button = document.getElementById(id);
+      if (button && button.classList) {
+        button.classList.toggle("active", ev.review_status === status);
+      }
+    }
+  }
+
+  async reviewEvent(eventId, status) {
+    const id = eventId || this.lightboxEventId || this.activeEventId;
+    const ev = this.events.find((item) => item.event_id === id);
+    if (!ev) return null;
+    try {
+      const res = await fetch(`/api/events/${encodeURIComponent(id)}/review/`, {
+        method: "PATCH",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ review_status: status }),
+      });
+      const data = await res.json();
+      if (!res.ok) throw new Error(data.error || "Không cập nhật được trạng thái duyệt");
+      ev.review_status = data.review_status || status;
+      if (data.review_note !== undefined) ev.review_note = data.review_note;
+      this.render();
+      if (this.lightboxEventId === id) this._renderLightbox(ev);
+      // Red box disappears immediately when the violation is dismissed.
+      this._syncPlayerEvents();
+      return ev;
+    } catch (err) {
+      console.error("Error reviewing event:", err);
+      return null;
     }
   }
 

@@ -12,5 +12,5 @@ echo Nhan Ctrl+C tren cua so nay neu muon dung server.
 echo ========================================================
 echo.
 
-".venv\Scripts\python.exe" manage.py runserver 127.0.0.1:8000
+".venv\Scripts\python.exe" manage.py runserver 127.0.0.1:8000 --noreload
 pause

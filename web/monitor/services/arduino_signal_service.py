@@ -32,6 +32,7 @@ class ArduinoSignalService:
     def __init__(self):
         self._lock = threading.RLock()
         self._serial = None
+        self._ready = False
         self.port = None
         self.last_state = None
 
@@ -43,27 +44,33 @@ class ArduinoSignalService:
             return cls._instance
 
     def is_connected(self) -> bool:
-        return self._serial is not None
+        return self._ready and self._serial is not None
 
     def _close(self):
+        self._ready = False
         if self._serial is not None:
             try:
                 self._serial.close()
+            except OSError:
+                pass
             finally:
                 self._serial = None
         self.last_state = None
 
     def disconnect(self):
         with self._lock:
+            warning = None
             if self._serial is not None:
                 try:
                     self._exchange("MANUAL ALL_RED")
-                except Exception:
-                    self.port = None
-                    raise
+                except (ConnectionError, OSError) as exc:
+                    warning = str(exc)
             self._close()
             self.port = None
-            return {"connected": False, "port": None}
+            result = {"connected": False, "port": None}
+            if warning:
+                result["warning"] = warning
+            return result
 
     def connect(self, port: str):
         if not isinstance(port, str) or not PORT_PATTERN.fullmatch(port):
@@ -76,7 +83,9 @@ class ArduinoSignalService:
             try:
                 time.sleep(2)  # Uno resets when USB Serial is opened.
                 self._serial.reset_input_buffer()
-                return self._exchange("STATUS")
+                state = self._exchange("STATUS")
+                self._ready = True
+                return state
             except Exception:
                 self._close()
                 self.port = None

@@ -43,10 +43,20 @@ class LiveSignalTimer:
 
     def __init__(self, timeline: SignalTimeline, config: dict, now_ms: int = 0):
         self.timeline = timeline
+        # Seed the schedule state so configure() can safely replay advance()
+        # before the first configuration has been applied.
+        self._steps = None
+        self._next_change_ms = None
+        self._step_index = 0
         self.configure(config, now_ms)
 
     def configure(self, config: dict, now_ms: int) -> None:
-        """Apply a new signal configuration immediately."""
+        """Apply a new signal configuration immediately.
+
+        First replay every phase change already due on the current schedule so a
+        late configure() never loses the timeline evidence before now_ms.
+        """
+        self.advance(now_ms)
         self._apply(config, now_ms)
 
     @property
