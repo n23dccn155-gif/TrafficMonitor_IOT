@@ -32,6 +32,7 @@ class RuleEngine:
             RedLightRule(rule_run_id=rule_run_id),
         ]
         self._emitted_event_ids = set()
+        self._manual_control = False
 
     def reset(self) -> None:
         self._emitted_event_ids.clear()
@@ -39,6 +40,13 @@ class RuleEngine:
             r.reset()
 
     def process_frame(self, frame: TrackFrame) -> List[ViolationEvent]:
+        manual_control = bool(self.timeline and self.timeline.get_phase_at(frame.video_timestamp_ms) == "ALL_YELLOW")
+        if manual_control != self._manual_control:
+            for rule in self.rules:
+                rule.reset()
+            self._manual_control = manual_control
+        if manual_control:
+            return []
         events: List[ViolationEvent] = []
         for track in frame.tracks:
             for rule in self.rules:

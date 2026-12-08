@@ -205,18 +205,18 @@ class Application {
     if (!res.ok) throw new Error("Không đọc được danh sách bản nhận diện");
     const data = await res.json();
     if (source !== this.currentVideo) return;
-    const runs = (data.runs || []).filter((run) => run.algorithm === "techgar");
+    const runs = data.runs || [];
     this.availableRuns = runs;
-    this.currentTrackingRunId = runs.find((run) => run.complete && run.algorithm === "techgar")?.run_id || null;
+    this.currentTrackingRunId = runs.find((run) => run.complete && run.algorithm === "3")?.run_id || null;
     const select = document.getElementById("trackingRunSelect");
     if (select) {
       select.innerHTML = "";
-      if (!this.currentTrackingRunId) select.add(new Option("Chưa có bản TechGAR đầy đủ", ""));
+      if (!this.currentTrackingRunId) select.add(new Option("Chưa có bản YOLOv8n đầy đủ", ""));
       for (const run of runs) {
         const coverage = run.source_frames
           ? ` / ${run.source_frames} khung hình` : " khung hình";
         const label = run.complete ? "đầy đủ" : "chưa đủ";
-        const algorithm = "TechGAR";
+        const algorithm = { "3": "YOLOv8n", "2": "MOG2 (không phân loại xe)", "1": "YOLO11s" }[run.algorithm] || "thuật toán chưa rõ";
         select.add(new Option(`${algorithm} · ${run.run_id} (${run.processed_frames}${coverage}, ${label})`, run.run_id));
       }
       select.value = this.currentTrackingRunId || "";
@@ -228,10 +228,10 @@ class Application {
     if (this.currentTrackingRunId) return;
     const source = this.currentVideo;
     const badge = document.getElementById("monitoringStatusBadge");
-    if (badge) badge.textContent = "Đang theo dõi xe bằng TechGAR; có thể mất vài phút...";
+    if (badge) badge.textContent = "Đang nhận diện video bằng YOLO; có thể mất vài phút...";
     const response = await fetch("/api/tracking/jobs/", {
       method: "POST", headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ source, algorithm: "techgar", width: 960 }),
+      body: JSON.stringify({ source, algorithm: "3", width: 1280 }),
     });
     const job = await response.json();
     if (!response.ok) throw new Error(job.error || "Không tạo được tác vụ nhận diện");
@@ -439,12 +439,14 @@ class Application {
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({
           scene_config_id: this.currentSceneId,
-          phase: this.signalPanel?.currentPhase || "UNKNOWN",
+          signal: this.signalPanel.serverConfig(),
         }),
       });
       const data = await res.json();
       if (!res.ok) throw new Error(data.error || "Không khởi động được nhận diện");
       this.currentRuleRunId = data.run_id;
+      this.signalPanel.setServerDriven(true);
+      this.signalPanel.applyServerState(data.signal);
       this.eventsManager.loadEvents(this.currentRuleRunId);
     } catch (e) {
       if (badge) badge.textContent = `Lỗi xử lý: ${e.message}`;
@@ -454,7 +456,7 @@ class Application {
   startLivePolling() {
     this.stopLivePolling();
     let polling = false;
-    let lastEventsFetch = 0;
+    let lastEventCount = null;
     const poll = async () => {
       if (this.currentStep !== 3 || this.selectedSourceType !== "live" || polling) return;
       polling = true;
@@ -471,22 +473,34 @@ class Application {
           return;
         }
         if (data.run_id === this.currentRuleRunId) {
+          this.signalPanel.applyServerState(data.signal);
+          if (data.signal_warning) this.signalPanel.showHardwareStatus(data.signal_warning);
           this.player.setLiveFrame(data.result_age_ms > 5000 ? null : data.frame);
           if (badge && data.status === "RUNNING") {
             const stats = data.frame?.detection_stats || {};
-            const tracked = stats.motion_tracks || 0;
+            const tracked = stats.yolo_tracks || 0;
+            const detected = stats.yolo_detections || 0;
             if (data.detector_warning) {
-              badge.textContent = "Lỗi TechGAR: " + data.detector_warning;
+              badge.textContent = "Lỗi YOLO: " + data.detector_warning;
+            } else if (data.signal?.paused) {
+              badge.textContent = `Đang nhận diện · ${tracked} xe có ID, ${detected} xe chưa có ID · tạm ngưng xử lý vi phạm`;
+            } else if (!data.model_ready) {
+              badge.textContent = "Đang tải mô hình YOLOv8...";
             } else if (data.result_age_ms > 5000) {
-              badge.textContent = "Theo dõi đang chậm — kiểm tra tải CPU";
+              badge.textContent = "Nhận diện đang chậm — kiểm tra tải CPU";
+            } else if (!tracked && !detected && stats.rejected_boxes > 0) {
+              badge.textContent = "YOLO nhận nhầm vùng quá lớn — hãy chỉnh góc camera";
+            } else if (!tracked && !detected) {
+              badge.textContent = "Camera có hình · YOLO chưa nhận ra ô tô hoặc xe máy";
             } else {
-              badge.textContent = "Camera trực tiếp · " + tracked + " xe có ID TechGAR";
+              badge.textContent = "Camera trực tiếp · " + tracked + " xe YOLO có ID, " + detected + " xe YOLO chưa có ID";
             }
           }
           if (badge && data.status === "FAILED") badge.textContent = `Lỗi xử lý: ${data.error}`;
           if (badge && data.status === "STARTING") badge.textContent = "Đang khởi động nhận diện...";
-          if (data.status === "RUNNING" && Date.now() - lastEventsFetch >= 5000) {
-            lastEventsFetch = Date.now();
+          // Poll runs every second; reload the list only when a new violation was saved.
+          if (data.status === "RUNNING" && data.event_count !== lastEventCount) {
+            lastEventCount = data.event_count;
             this.eventsManager.loadEvents(this.currentRuleRunId);
           }
         }
@@ -497,23 +511,25 @@ class Application {
       }
     };
     poll();
-    this.livePollInterval = setInterval(poll, 1000);
+    this.livePollInterval = setInterval(poll, 500);  // khung xe, đèn và vi phạm mới
   }
 
   stopLivePolling() {
     if (this.livePollInterval) clearInterval(this.livePollInterval);
     this.livePollInterval = null;
     this.player?.setLiveFrame(null);
+    this.signalPanel?.setServerDriven(false);
   }
 
-  onSignalPhaseChanged(phase) {
-    if (this.currentStep !== 3 || this.selectedSourceType !== "live") return;
+  sendSignalConfig(config) {
     fetch("/api/live/phase/", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ phase }),
-    }).then((response) => {
-      if (!response.ok) console.warn("Máy chủ chưa nhận được pha đèn:", response.status);
+      body: JSON.stringify(config),
+    }).then(async (response) => {
+      const data = await response.json();
+      if (response.ok) this.signalPanel.applyServerState(data);
+      else console.warn("Máy chủ chưa nhận được cấu hình đèn:", data.error || response.status);
     }).catch((e) => console.warn("Không cập nhật được tín hiệu đèn:", e));
   }
 
@@ -556,7 +572,7 @@ class Application {
     this.eventsManager.reset();
     const run = this.availableRuns?.find((item) => item.run_id === runId);
     const badge = document.getElementById("monitoringStatusBadge");
-    if (badge && run?.algorithm === "techgar") badge.textContent = "TechGAR theo dõi chuyển động và giữ ID; chưa phân loại ô tô/xe máy.";
+    if (badge && run?.algorithm === "2") badge.textContent = "MOG2 chỉ bám vật chuyển động; nhãn xe là unknown. Chọn YOLOv8n để phân loại xe.";
     if (this.player) {
       this.player.setRun(this.currentTrackingRunId);
     }
