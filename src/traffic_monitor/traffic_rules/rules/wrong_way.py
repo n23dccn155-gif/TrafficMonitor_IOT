@@ -6,9 +6,12 @@ from __future__ import annotations
 import math
 from typing import Optional
 
-from ..geometry import point_in_polygon, scale_bbox, scale_point, vector_angle_degrees
+from ..geometry import (
+    bbox_center, bbox_iou, point_in_polygon, point_to_segment_distance,
+    scale_bbox, scale_point, vector_angle_degrees,
+)
 from ..schemas import SceneConfig, SignalTimeline, TrackFrame, TrackObservation, ViolationEvent
-from .base import BaseRule, RuleState
+from .base import BaseRule
 
 
 class WrongWayRule(BaseRule):
@@ -19,12 +22,58 @@ class WrongWayRule(BaseRule):
         min_consecutive_frames: int = 3,
         angle_threshold_deg: float = 120.0,
         max_frame_gap: int = 1,
+        max_gap_ms: Optional[int] = None,
+        forward_jitter_px: float = 4.0,
+        max_history_points: int = 20,
+        center_fallback: bool = False,
+        region_hysteresis_px: float = 0.0,
+        min_center_displacement_px: float = 0.0,
+        max_stationary_iou: Optional[float] = None,
+        max_step_px: Optional[float] = None,
+        rearm_cooldown_ms: Optional[int] = None,
     ):
-        super().__init__("wrong_way", rule_run_id)
+        super().__init__("wrong_way", rule_run_id, rearm_cooldown_ms=rearm_cooldown_ms)
         self.min_displacement_px = min_displacement_px
         self.min_consecutive_frames = min_consecutive_frames
         self.angle_threshold_deg = angle_threshold_deg
         self.max_frame_gap = max(1, int(max_frame_gap))
+        self.max_gap_ms = max_gap_ms
+        self.forward_jitter_px = float(forward_jitter_px)
+        self.max_history_points = max(2, int(max_history_points))
+        self.center_fallback = bool(center_fallback)
+        self.region_hysteresis_px = float(region_hysteresis_px)
+        self.min_center_displacement_px = float(min_center_displacement_px)
+        self.max_stationary_iou = max_stationary_iou
+        self.max_step_px = max_step_px
+
+    @staticmethod
+    def _find_region(pt, bbox, scene: SceneConfig, center_fallback: bool):
+        for road in scene.roads.values():
+            for region in road.direction_regions:
+                if point_in_polygon(pt, region.polygon):
+                    return road, region
+        if center_fallback:
+            ctr = [(bbox[0] + bbox[2]) // 2, (bbox[1] + bbox[3]) // 2]
+            for road in scene.roads.values():
+                for region in road.direction_regions:
+                    if point_in_polygon(ctr, region.polygon):
+                        return road, region
+        return None, None
+
+    def _match_region(self, pt, bbox, scene: SceneConfig, prev_region_id: Optional[str] = None):
+        road, region = self._find_region(pt, bbox, scene, self.center_fallback)
+        if region is None:
+            return None, None
+        if prev_region_id and region.id != prev_region_id and self.region_hysteresis_px > 0.0:
+            prev_region = next((r for r in road.direction_regions if r.id == prev_region_id), None)
+            if prev_region is not None and road.center_boundary and len(road.center_boundary) >= 2:
+                dist_to_center = min(
+                    point_to_segment_distance(pt, road.center_boundary[i], road.center_boundary[i + 1])
+                    for i in range(len(road.center_boundary) - 1)
+                )
+                if dist_to_center < self.region_hysteresis_px:
+                    return road, prev_region
+        return road, region
 
     def evaluate(
         self,
@@ -35,6 +84,37 @@ class WrongWayRule(BaseRule):
     ) -> Optional[ViolationEvent]:
         key = (frame.segment_id, observation.track_id)
         if self.is_locked(frame.segment_id, observation.track_id):
+            if self.rearm_cooldown_ms is None or observation.observation_kind != "detection":
+                return None
+            pt = scale_point(observation.ground_point_xy, frame.processing_size, scene.reference_size)
+            bbox = scale_bbox(observation.bbox_xyxy, frame.processing_size, scene.reference_size)
+            hist = self._track_history.get(key)
+            if scene.intersection_polygon and point_in_polygon(pt, scene.intersection_polygon):
+                compliant = True
+                if hist is not None:
+                    hist["locked_last_pt"] = None
+            else:
+                prev_reg_id = hist.get("region_id") if hist else None
+                _, matched_region = self._match_region(pt, bbox, scene, prev_region_id=prev_reg_id)
+                if matched_region is None:
+                    compliant = True
+                    if hist is not None:
+                        hist["locked_last_pt"] = None
+                else:
+                    allowed_mag = math.hypot(matched_region.allowed_direction[0], matched_region.allowed_direction[1])
+                    last_pt = hist.get("locked_last_pt") if hist else None
+                    if hist is not None and hist.get("region_id") == matched_region.id and last_pt is not None and allowed_mag >= 1e-6:
+                        ax = matched_region.allowed_direction[0] / allowed_mag
+                        ay = matched_region.allowed_direction[1] / allowed_mag
+                        step_proj = (pt[0] - last_pt[0]) * ax + (pt[1] - last_pt[1]) * ay
+                        compliant = step_proj > self.forward_jitter_px
+                    else:
+                        compliant = False
+                    if hist is not None:
+                        hist["region_id"] = matched_region.id
+                        hist["locked_last_pt"] = pt
+            if self.try_rearm(frame.segment_id, observation.track_id, frame.video_timestamp_ms, compliant):
+                self._track_history.pop(key, None)
             return None
 
         # Only use confirmed detections for reliable violation proof
@@ -50,27 +130,32 @@ class WrongWayRule(BaseRule):
             self._track_history.pop(key, None)
             return None
 
-        # Find which direction region vehicle is in
-        matched_region = None
-        for road in scene.roads.values():
-            for region in road.direction_regions:
-                if point_in_polygon(pt, region.polygon):
-                    matched_region = region
-                    break
-            if matched_region:
-                break
+        prev_region_id = self._track_history.get(key, {}).get("region_id")
+        _, matched_region = self._match_region(pt, bbox, scene, prev_region_id=prev_region_id)
 
         if not matched_region:
             self._track_history.pop(key, None)
             return None
 
-        if self._track_history.get(key, {}).get("region_id") != matched_region.id:
-            self._track_history.pop(key, None)
-        else:
-            delta_frames = frame.frame_index - self._track_history[key].get("last_frame_index", frame.frame_index - 1)
-            if not (1 <= delta_frames <= self.max_frame_gap):
-                # A missing detection gap beyond max_frame_gap breaks a consecutive confirmation sequence.
+        prev_hist = self._track_history.get(key)
+        if prev_hist is not None:
+            if prev_hist.get("region_id") != matched_region.id:
                 self._track_history.pop(key, None)
+            elif self.max_step_px is not None and prev_hist.get("points"):
+                last_pt = prev_hist["points"][-1]
+                if math.hypot(pt[0] - last_pt[0], pt[1] - last_pt[1]) > self.max_step_px:
+                    self._track_history.pop(key, None)
+            if key in self._track_history:
+                if self.max_gap_ms is not None:
+                    prev_ms = prev_hist.get("last_ms", frame.video_timestamp_ms)
+                    delta_ms = frame.video_timestamp_ms - prev_ms
+                    if frame.frame_index < prev_hist.get("last_frame_index", frame.frame_index) or not (0 <= delta_ms <= self.max_gap_ms):
+                        self._track_history.pop(key, None)
+                else:
+                    delta_frames = frame.frame_index - prev_hist.get("last_frame_index", frame.frame_index - 1)
+                    if not (1 <= delta_frames <= self.max_frame_gap):
+                        # A missing detection gap beyond max_frame_gap breaks a consecutive confirmation sequence.
+                        self._track_history.pop(key, None)
 
         # Maintain track history
         hist = self._track_history.setdefault(
@@ -82,12 +167,18 @@ class WrongWayRule(BaseRule):
                 "first_bbox": bbox,
                 "consecutive_violation_count": 0,
                 "last_frame_index": frame.frame_index,
+                "last_ms": frame.video_timestamp_ms,
             },
         )
         hist["last_frame_index"] = frame.frame_index
-        hist["points"].append((pt[0], pt[1], frame.video_timestamp_ms))
-        if len(hist["points"]) > 20:
+        hist["last_ms"] = frame.video_timestamp_ms
+        hist["points"].append((pt[0], pt[1], frame.video_timestamp_ms, bbox))
+        if len(hist["points"]) > self.max_history_points:
             hist["points"].pop(0)
+
+        # Seed history on tentative Frame 1 without evaluating or emitting violations.
+        if observation.track_quality != "confirmed":
+            return None
 
         # Need at least 2 distinct points separated by time
         if len(hist["points"]) < 2:
@@ -109,9 +200,28 @@ class WrongWayRule(BaseRule):
         prev_pt = hist["points"][-2]
         step_proj = (pt[0] - prev_pt[0]) * ax + (pt[1] - prev_pt[1]) * ay
 
-        if dist < self.min_displacement_px or step_proj > 1.0:
+        if step_proj > self.forward_jitter_px:
             hist["consecutive_violation_count"] = 0
             return None
+
+        if dist < self.min_displacement_px:
+            hist["consecutive_violation_count"] = 0
+            return None
+
+        if step_proj > 0.0:
+            # Tiny 1-4px bbox edge jitter forward: pause without erasing prior confirmation.
+            return None
+
+        anchor_bbox = anchor_pt[3] if len(anchor_pt) > 3 else None
+        if anchor_bbox is not None and (self.min_center_displacement_px > 0.0 or self.max_stationary_iou is not None):
+            anchor_ctr = bbox_center(anchor_bbox)
+            cur_ctr = bbox_center(bbox)
+            if self.min_center_displacement_px > 0.0 and math.hypot(cur_ctr[0] - anchor_ctr[0], cur_ctr[1] - anchor_ctr[1]) < self.min_center_displacement_px:
+                hist["consecutive_violation_count"] = 0
+                return None
+            if self.max_stationary_iou is not None and bbox_iou(anchor_bbox, bbox) >= self.max_stationary_iou:
+                hist["consecutive_violation_count"] = 0
+                return None
 
         # Compare movement vector with allowed direction
         angle = vector_angle_degrees((dx, dy), matched_region.allowed_direction)
@@ -124,9 +234,16 @@ class WrongWayRule(BaseRule):
 
             if hist["consecutive_violation_count"] >= self.min_consecutive_frames:
                 # Trigger confirmed violation once and lock!
-                self.lock_track(frame.segment_id, observation.track_id)
+                hist["locked_last_pt"] = pt
+                occurrence = self.lock_track(
+                    frame.segment_id, observation.track_id, at_ms=frame.video_timestamp_ms
+                )
                 event_id = ViolationEvent.generate_id(
-                    self.rule_run_id, frame.segment_id, observation.track_id, self.rule_name
+                    self.rule_run_id,
+                    frame.segment_id,
+                    observation.track_id,
+                    self.rule_name,
+                    occurrence=occurrence,
                 )
                 reason = (
                     f"Xe ID {observation.track_id} ({observation.vehicle_type}) di chuyển ngược chiều tại {matched_region.name} "

@@ -21,6 +21,7 @@ class ViolationEventsManager {
   constructor(player) {
     this.player = player;
     this.events = [];
+    this.liveViolations = [];
     this.activeEventId = null;
     this.requestId = 0;
 
@@ -65,18 +66,34 @@ class ViolationEventsManager {
     }
   }
 
+  setLiveViolations(events) {
+    this.liveViolations = Array.isArray(events) ? events : [];
+    this._syncPlayerEvents();
+  }
+
   _syncPlayerEvents() {
+    let targetEvents = this.events;
+    if (this.liveViolations && this.liveViolations.length) {
+      const byId = new Map((this.events || []).map((ev) => [ev.event_id, ev]));
+      for (const ev of this.liveViolations) {
+        if (ev?.event_id && !byId.has(ev.event_id)) {
+          byId.set(ev.event_id, ev);
+        }
+      }
+      targetEvents = Array.from(byId.values());
+    }
     if (this.player?.setViolationEvents) {
-      this.player.setViolationEvents(this.events);
+      this.player.setViolationEvents(targetEvents);
     } else if (this.player) {
       // Older mock players in tests only expose the property.
-      this.player.violationEvents = this.events;
+      this.player.violationEvents = targetEvents;
     }
   }
 
   reset() {
     this.requestId++;
     this.events = [];
+    this.liveViolations = [];
     this._syncPlayerEvents();
     this.activeEventId = null;
     this.lightboxEventId = null;

@@ -242,7 +242,42 @@ async function main() {
   const motionBox = boxes.at(-1);
   assert.equal(motionBox.color, "#a855f7", "Motion candidate keeps purple color (#a855f7)");
 
-  // 7. Reset clears violationEvents
+  // 7. Multiple violations on the same track (even sharing timestamp) render together
+  player.setLiveMode(true);
+  eventsManager.setLiveViolations([
+    {
+      event_id: "ev_combo_1",
+      track_id: 21,
+      vehicle_type: "car",
+      rule_type: "wrong_way",
+      event_timestamp_ms: 2000,
+      review_status: "pending",
+    },
+    {
+      event_id: "ev_combo_2",
+      track_id: 21,
+      vehicle_type: "car",
+      rule_type: "red_light",
+      event_timestamp_ms: 2000,
+      review_status: "pending",
+    },
+  ]);
+  boxes.length = 0;
+  labels.length = 0;
+  player.setLiveFrame({
+    processing_size: [320, 240],
+    video_timestamp_ms: 2500,
+    tracks: [{ track_id: 21, vehicle_type: "car", bbox_xyxy: [32, 24, 64, 48] }],
+  });
+  assert.equal(boxes.at(-1).color, "#ef4444");
+  assert.equal(labels.at(-1).text, "ID:21 car · Ngược Chiều · Vượt Đèn Đỏ");
+
+  // Older DB loadEvents snapshot must NOT drop newer liveViolations buffered in eventsManager
+  eventsManager.events = [eventsManager.liveViolations[0]];
+  eventsManager._syncPlayerEvents();
+  assert.equal(player.violationEvents.length, 2, "DB sync must keep unsaved liveViolations");
+
+  // 8. Reset clears violationEvents and liveViolations
   eventsManager.reset();
   assert.deepEqual(player.violationEvents, [], "reset() must clear player.violationEvents");
 

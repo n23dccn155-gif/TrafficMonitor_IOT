@@ -21,7 +21,7 @@ class VideoCanvasPlayer {
     this.liveMediaSize = null;
     this.violationEvents = [];
     this._liveDisplayBoxes = new Map();
-    this._lerpDurationMs = 50;
+    this._lerpDurationMs = 35;
 
     this._bindEvents();
     this._startRenderLoop();
@@ -99,21 +99,28 @@ class VideoCanvasPlayer {
   _leadBbox(trk, frame) {
     const raw = trk?.bbox_xyxy;
     if (!Array.isArray(raw) || raw.length < 4) return raw;
-    if (!this.liveMode || trk.observation_kind !== "detection" ||
-        !Array.isArray(trk.velocity_px_per_ms) || !(frame?.inference_ms > 0)) {
+    if (!this.liveMode || (trk.observation_kind !== "detection" && trk.visual_tracked !== true) ||
+        !Array.isArray(trk.velocity_px_per_ms)) {
+      return [...raw];
+    }
+    const inferMs = Math.max(0, frame?.inference_ms || 0);
+    const frameAgeMs = Math.min(120, Math.max(0, frame?.frame_age_ms || 0));
+    const resultAgeMs = Math.min(120, Math.max(0, frame?.result_age_ms || 0));
+    if (inferMs + frameAgeMs + resultAgeMs <= 0) {
       return [...raw];
     }
     const [vx, vy] = trk.velocity_px_per_ms;
     const speed = Math.hypot(vx, vy);
     if (speed < 0.03) return [...raw];
 
-    const leadMs = Math.min(180, frame.inference_ms * 0.65);
+    const totalLagMs = inferMs + frameAgeMs + resultAgeMs + 30;
+    const leadMs = Math.min(260, totalLagMs * 0.78);
     let dx = vx * leadMs;
     let dy = vy * leadMs;
     const [bx1, by1, bx2, by2] = raw;
     const bw = Math.max(1, bx2 - bx1);
     const bh = Math.max(1, by2 - by1);
-    const maxStep = 0.45 * Math.hypot(bw, bh);
+    const maxStep = 1.1 * Math.hypot(bw, bh);
     const step = Math.hypot(dx, dy);
     if (step > maxStep && step > 0) {
       dx *= maxStep / step;
@@ -226,19 +233,29 @@ class VideoCanvasPlayer {
     this.video.currentTime = timestampMs / 1000.0;
   }
 
-  _violationFor(track, nowMs) {
+  _violationsFor(track, nowMs) {
     if (!track || track.track_source === "motion" || !this.violationEvents || !this.violationEvents.length) {
-      return null;
+      return [];
     }
     const matched = this.violationEvents.filter((ev) =>
       ev.track_id === track.track_id &&
       ev.review_status !== "dismissed" &&
       (nowMs == null || nowMs >= ev.event_timestamp_ms)
     );
-    if (!matched.length) return null;
-    return matched.reduce((latest, ev) =>
-      !latest || (ev.event_timestamp_ms || 0) > (latest.event_timestamp_ms || 0) ? ev : latest
-    , null);
+    if (!matched.length) return [];
+    matched.sort((a, b) => (a.event_timestamp_ms || 0) - (b.event_timestamp_ms || 0));
+    const uniqueByRule = new Map();
+    for (const ev of matched) {
+      uniqueByRule.set(ev.rule_type, ev);
+    }
+    return Array.from(uniqueByRule.values()).sort(
+      (a, b) => (a.event_timestamp_ms || 0) - (b.event_timestamp_ms || 0)
+    );
+  }
+
+  _violationFor(track, nowMs) {
+    const list = this._violationsFor(track, nowMs);
+    return list.length ? list[list.length - 1] : null;
   }
 
   _addBufferedRange(fromMs, toMs) {
@@ -368,20 +385,22 @@ class VideoCanvasPlayer {
       const bw = x2 - x1;
       const bh = y2 - y1;
 
-      const violation = this._violationFor(trk, nowMs);
+      const violations = this._violationsFor(trk, nowMs);
 
       // Color and line width based on vehicle type or violation
       let color = "#3b82f6"; // blue
       let lineWidth = 2;
       let label = "";
 
-      if (violation) {
+      if (violations.length) {
         color = "#ef4444"; // red for violation
         lineWidth = 3;
-        const ruleLabel = typeof violationRuleLabel === "function"
-          ? violationRuleLabel(violation.rule_type)
-          : (violation.rule_type === "wrong_way" ? "Ngược Chiều" : violation.rule_type === "lane_encroachment" ? "Lấn Vạch" : "Vượt Đèn Đỏ");
-        label = `ID:${trk.track_id} ${trk.vehicle_type || "vehicle"} · ${ruleLabel}`;
+        const ruleLabels = violations.map((ev) =>
+          typeof violationRuleLabel === "function"
+            ? violationRuleLabel(ev.rule_type)
+            : (ev.rule_type === "wrong_way" ? "Ngược Chiều" : ev.rule_type === "lane_encroachment" ? "Lấn Vạch" : "Vượt Đèn Đỏ")
+        );
+        label = `ID:${trk.track_id} ${trk.vehicle_type || "vehicle"} · ${ruleLabels.join(" · ")}`;
       } else {
         if (trk.track_source === "motion") color = "#a855f7"; // motion candidate
         else if (trk.vehicle_type === "motorcycle") color = "#06b6d4"; // cyan

@@ -245,9 +245,17 @@ class ViolationEvent:
     review_note: str = ""
 
     @classmethod
-    def generate_id(cls, rule_run_id: str, segment_id: str, track_id: int, rule_type: str) -> str:
+    def generate_id(
+        cls,
+        rule_run_id: str,
+        segment_id: str,
+        track_id: int,
+        rule_type: str,
+        occurrence: int = 1,
+    ) -> str:
         """Deterministic stable event ID formula."""
-        return f"{rule_run_id}_{segment_id}_trk{track_id}_{rule_type}"
+        base = f"{rule_run_id}_{segment_id}_trk{track_id}_{rule_type}"
+        return base if occurrence <= 1 else f"{base}_{occurrence}"
 
     def to_dict(self) -> dict:
         return {

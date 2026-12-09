@@ -1,8 +1,10 @@
+import cv2
 import numpy as np
 
 from monitor.services.input_optimizer import (
-    FORGET_AFTER_FRAMES, STITCH_MAX_GAP_MS, TrackFilter, adaptive_imgsz, box_in_roi,
-    box_to_frame, point_in_roi, roi_rect, scene_polygons, yolo_input_size,
+    FORGET_AFTER_FRAMES, LIVE_NEW_TRACK_CONF, STITCH_MAX_GAP_MS, TabletopRoadDetector,
+    TrackFilter, adaptive_imgsz, box_in_roi, box_to_frame, is_usable_tabletop_proxy_box,
+    point_in_roi, roi_rect, scene_polygons, yolo_input_size,
 )
 from src.traffic_monitor.traffic_rules.schemas import SceneConfig
 
@@ -391,3 +393,244 @@ def test_direct_tracking_assigns_id_on_frame_1_and_tracks_zero_iou_fast_car():
     ], now_ms=400, direct_tracking=True)
     assert s3[0]["track_id"] == 1 and s3[0]["bridged"] is True
     assert s3[1]["track_id"] is None
+
+
+def test_tabletop_proxy_filter_and_quarter_edge_roi():
+    assert is_usable_tabletop_proxy_box([100, 100, 160, 145], 640, 480, 0.35) is True
+    # Quá lớn (bằng 25% khung hình -> bàn/bảng mạch) hoặc conf < 0.14 hoặc quá dẹt -> từ chối
+    assert is_usable_tabletop_proxy_box([0, 0, 320, 240], 640, 480, 0.80) is False
+    assert is_usable_tabletop_proxy_box([100, 100, 160, 145], 640, 480, 0.12) is False
+    assert is_usable_tabletop_proxy_box([100, 100, 300, 120], 640, 480, 0.50) is False
+
+    # Điểm 1/4 bên phải box nằm trong ROI (tâm và đáy vừa chớm ngoài mép trái) -> vẫn nhận
+    square = [[125, 100], [300, 100], [300, 300], [125, 300]]
+    assert box_in_roi([100, 270, 140, 315], [square]) is True
+    assert box_in_roi([10, 10, 50, 50], [square]) is False
+
+
+def test_visual_template_follower_tracks_motion_blur_and_keeps_id():
+    """Khi YOLO rớt vì xe chạy nhanh + nhòe chuyển động, Visual Template Follower bám đúng xe và giữ ID."""
+    bg = np.full((320, 640, 3), 210, dtype=np.uint8)
+    patch = np.zeros((44, 68, 3), dtype=np.uint8)
+    patch[:] = (200, 40, 20)
+    patch[8:36, 12:56] = (40, 200, 230)
+    patch[16:28, 44:62] = (30, 30, 230)
+
+    def draw_at(x1, y1, blur_k=1):
+        img = bg.copy()
+        img[y1:y1 + 44, x1:x1 + 68] = patch
+        if blur_k > 1:
+            k = np.zeros((blur_k, blur_k), dtype=np.float32)
+            k[blur_k // 2, :] = 1.0 / blur_k
+            img = cv2.filter2D(img, -1, k)
+        return img
+
+    tracks = TrackFilter(min_frames=2, smooth_points=1, smooth_alpha=0.8, new_track_conf=LIVE_NEW_TRACK_CONF)
+    for fidx, x1 in enumerate((80, 110)):
+        tracks.next_frame()
+        states = tracks.update_frame(
+            [{"raw_id": None, "class_confidence": 0.15, "vehicle_type": "car",
+              "bbox_xyxy": [x1, 140, x1 + 68, 184], "point": [x1 + 34, 184]}],
+            now_ms=fidx * 100, frame=draw_at(x1, 140), direct_tracking=True,
+        )
+    assert states[0]["track_id"] == 1 and states[0]["confirmed"] is True
+
+    # Frame tiếp theo: xe phóng vọt +140px (tới x1=250) kèm nhòe 21px làm YOLO rớt detection!
+    tracks.next_frame()
+    blurred_frame = draw_at(250, 140, blur_k=21)
+    coasted = tracks.coasted_tracks(250, frame_size=[640, 320], frame=blurred_frame, active_boxes=[])
+    assert len(coasted) == 1
+    assert coasted[0]["track_id"] == 1
+    assert coasted[0]["visual_tracked"] is True
+    assert coasted[0]["observation_kind"] == "prediction"
+    assert abs(coasted[0]["bbox_xyxy"][0] - 250) <= 12
+    assert coasted[0]["velocity_px_per_ms"][0] > 0.2
+
+    # Khi xe rẽ góc 90 độ xuống dưới và YOLO thấy lại ở [255, 220] -> vẫn nối đúng ID=1 nhờ visual_point!
+    tracks.next_frame()
+    re_states = tracks.update_frame(
+        [{"raw_id": None, "class_confidence": 0.45, "vehicle_type": "car",
+          "bbox_xyxy": [255, 210, 323, 254], "point": [289, 254]}],
+        now_ms=400, frame=draw_at(255, 210), direct_tracking=True,
+    )
+    assert re_states[0]["track_id"] == 1
+
+    # Nếu xe rời khỏi ảnh hoàn toàn -> template score thấp, không bám bóng ma lên nền trống.
+    tracks.next_frame()
+    ghosts = tracks.coasted_tracks(550, frame_size=[640, 320], frame=bg, active_boxes=[])
+    assert all(not g["visual_tracked"] for g in ghosts)
+
+
+def test_expanded_gate_stitches_fast_accelerating_car_from_rest():
+    """Xe đột ngột phóng nhanh từ đứng yên sau khi mất dấu 400ms vẫn giữ đúng ID (nhưng không ghép nhầm xe khác màu)."""
+    blue, red = (255, 0, 0), (0, 0, 255)
+    frame0 = _frame_with_boxes([((80, 100, 130, 140), blue)], size=(200, 640))
+    tracks = TrackFilter(min_frames=1, smooth_points=1, new_track_conf=LIVE_NEW_TRACK_CONF)
+    for fidx in range(2):
+        tracks.next_frame()
+        tracks.update_frame(
+            [{"raw_id": None, "class_confidence": 0.6, "vehicle_type": "car",
+              "bbox_xyxy": [80, 100, 130, 140], "point": [105, 140]}],
+            now_ms=fidx * 100, frame=frame0, direct_tracking=True,
+        )
+    # Rớt 400ms (không có frame cho visual track), xe cùng màu xanh phóng xa 220px tới x=300
+    tracks.next_frame()
+    frame_fast = _frame_with_boxes([((300, 100, 350, 140), blue)], size=(200, 640))
+    st = tracks.update_frame(
+        [{"raw_id": None, "class_confidence": 0.6, "vehicle_type": "car",
+          "bbox_xyxy": [300, 100, 350, 140], "point": [325, 140]}],
+        now_ms=500, frame=frame_fast, direct_tracking=True,
+    )
+    assert st[0]["track_id"] == 1
+
+    # Nếu ở xa 220px đó lại là xe màu ĐỎ -> bị appearance guard từ chối và cấp ID mới
+    tracks.next_frame()
+    frame_red = _frame_with_boxes([((520, 100, 570, 140), red)], size=(200, 640))
+    st_diff = tracks.update_frame(
+        [{"raw_id": None, "class_confidence": 0.6, "vehicle_type": "car",
+          "bbox_xyxy": [520, 100, 570, 140], "point": [545, 140]}],
+        now_ms=900, frame=frame_red, direct_tracking=True,
+    )
+    assert st_diff[0]["track_id"] != 1
+
+
+def _make_textured_car(w: int, h: int, body_bgr, accent_bgr=(40, 200, 230)):
+    patch = np.full((h, w, 3), body_bgr, dtype=np.uint8)
+    patch[max(2, h // 5):max(4, 4 * h // 5), max(2, w // 5):max(4, 4 * w // 5)] = accent_bgr
+    patch[max(1, h // 3):max(3, 2 * h // 3), max(2, 2 * w // 3):max(4, w - 3)] = (25, 25, 220)
+    return patch
+
+
+def test_visual_static_lock_keeps_parked_car_id_indefinitely_and_drops_when_removed():
+    """Xe đứng yên mất YOLO liên tục 10 giây vẫn giữ đúng 1 ID; nhấc xe ra thì tự tắt sau 2s."""
+    bg = np.full((360, 640, 3), 205, dtype=np.uint8)
+    car_patch = _make_textured_car(70, 48, (35, 35, 35))
+    frame_car = bg.copy()
+    frame_car[150:198, 120:190] = car_patch
+
+    tracks = TrackFilter(min_frames=2, smooth_points=1, smooth_alpha=0.78, new_track_conf=LIVE_NEW_TRACK_CONF)
+    for fidx in range(3):
+        tracks.next_frame()
+        st = tracks.update_frame(
+            [{"raw_id": None, "class_confidence": 0.5, "vehicle_type": "car",
+              "bbox_xyxy": [120, 150, 190, 198], "point": [155, 198]}],
+            now_ms=fidx * 100, frame=frame_car, direct_tracking=True,
+        )
+    assert st[0]["track_id"] == 1 and st[0]["confirmed"] is True
+
+    # Mất YOLO liên tục 10.000 ms (vượt xa 2s & 4s cũ): vẫn giữ ID=1 nhờ Visual Static Lock!
+    for step in range(1, 51):
+        tracks.next_frame()
+        now_ms = 200 + step * 200
+        coasted = tracks.coasted_tracks(now_ms, frame_size=[640, 360], frame=frame_car, active_boxes=[])
+        assert len(coasted) == 1
+        assert coasted[0]["track_id"] == 1
+        assert coasted[0]["static_locked"] is True
+        assert coasted[0]["observation_kind"] == "prediction"
+
+    # Giây thứ 11 YOLO thấy lại xe -> vẫn nối về đúng ID=1!
+    tracks.next_frame()
+    resumed = tracks.update_frame(
+        [{"raw_id": None, "class_confidence": 0.5, "vehicle_type": "car",
+          "bbox_xyxy": [120, 150, 190, 198], "point": [155, 198]}],
+        now_ms=10_400, frame=frame_car, direct_tracking=True,
+    )
+    assert resumed[0]["track_id"] == 1
+
+    # Nhấc xe ra khỏi sa bàn (chỉ còn nền trắng trống): sau > coast_static_ms (2s) nhãn biến mất sạch.
+    tracks.next_frame()
+    assert tracks.coasted_tracks(12_600, frame_size=[640, 360], frame=bg, active_boxes=[]) == []
+
+
+def test_fast_car_passing_parked_car_never_steals_id():
+    """Xe đen chạy nhanh lướt sát xe bạc đứng yên và bị rớt 1 frame -> không bao giờ cướp/nhảy ID."""
+    bg = np.full((400, 640, 3), 205, dtype=np.uint8)
+    black_car = _make_textured_car(64, 46, (25, 25, 25), accent_bgr=(90, 90, 90))
+    silver_car = _make_textured_car(68, 46, (215, 210, 205), accent_bgr=(140, 150, 165))
+
+    def render(black_x):
+        img = bg.copy()
+        img[140:186, 280:348] = silver_car
+        img[200:246, black_x:black_x + 64] = black_car
+        return img
+
+    tracks = TrackFilter(min_frames=2, smooth_points=1, smooth_alpha=0.78, new_track_conf=LIVE_NEW_TRACK_CONF)
+    # Seed xe đen (ID:1) chạy sang phải (120 -> 190 -> 250) và xe bạc đứng yên (ID:2) ở x=280.
+    for fidx, bx in enumerate((120, 190, 250)):
+        tracks.next_frame()
+        st = tracks.update_frame([
+            {"raw_id": None, "class_confidence": 0.6, "vehicle_type": "car",
+             "bbox_xyxy": [bx, 200, bx + 64, 246], "point": [bx + 32, 246]},
+            {"raw_id": None, "class_confidence": 0.6, "vehicle_type": "car",
+             "bbox_xyxy": [280, 140, 348, 186], "point": [314, 186]},
+        ], now_ms=fidx * 100, frame=render(bx), direct_tracking=True)
+    assert [s["track_id"] for s in st] == [1, 2]
+
+    # Frame rớt mất cả 2 hoặc chỉ thấy xe bạc: xe bạc giữ khóa ID:2, xe đen coast qua x=310 (gần xe bạc!).
+    tracks.next_frame()
+    coasted = tracks.coasted_tracks(300, frame_size=[640, 400], frame=render(315), active_boxes=[])
+    by_id = {c["track_id"]: c for c in coasted}
+    assert 2 in by_id and by_id[2]["bbox_xyxy"][0] >= 270 and by_id[2]["bbox_xyxy"][1] <= 150
+
+    # Frame kế tiếp: xe đen thoát sang x=380 (chỉ còn thấy mỗi box xe đen, xe bạc tạm rớt YOLO!)
+    # ID:2 đang ngồi nguyên tại [280, 140] -> ID:2 KHÔNG ĐƯỢC phép nhảy sang [380, 200]; xe đen giữ đúng ID:1!
+    tracks.next_frame()
+    st_after = tracks.update_frame([
+        {"raw_id": None, "class_confidence": 0.6, "vehicle_type": "car",
+         "bbox_xyxy": [380, 200, 444, 246], "point": [412, 246]},
+    ], now_ms=420, frame=render(380), direct_tracking=True)
+    assert st_after[0]["track_id"] == 1
+    coasted_after = tracks.coasted_tracks(420, frame_size=[640, 400], frame=render(380), active_boxes=[[380, 200, 444, 246]])
+    assert [c["track_id"] for c in coasted_after] == [2]
+
+
+def test_lab_appearance_and_still_here_block_black_to_white_silver_jump():
+    """Xe đen ở Đường A không bao giờ nối nhầm sang xe trắng-bạc ở Đường B (cùng ít bão hòa HSV)."""
+    bg = np.full((360, 800, 3), 205, dtype=np.uint8)
+    black_car = _make_textured_car(72, 64, (22, 22, 24), accent_bgr=(70, 70, 75))
+    white_silver = _make_textured_car(84, 54, (225, 228, 232), accent_bgr=(165, 175, 190))
+    frame = bg.copy()
+    frame[81:145, 468:540] = black_car
+    frame[204:258, 649:733] = white_silver
+
+    tracks = TrackFilter(min_frames=1, smooth_points=1, new_track_conf=LIVE_NEW_TRACK_CONF)
+    for fidx in range(2):
+        tracks.next_frame()
+        st = tracks.update_frame([
+            {"raw_id": None, "class_confidence": 0.6, "vehicle_type": "car",
+             "bbox_xyxy": [468, 81, 540, 145], "point": [504, 145]},
+        ], now_ms=fidx * 100, frame=frame, direct_tracking=True)
+    assert st[0]["track_id"] == 1
+
+    # Gap 1000ms: xe đen không xuất hiện trong YOLO, chỉ có box trắng-bạc cách ~216px -> phải cấp ID mới!
+    tracks.next_frame()
+    st_other = tracks.update_frame([
+        {"raw_id": None, "class_confidence": 0.6, "vehicle_type": "car",
+         "bbox_xyxy": [649, 204, 733, 258], "point": [691, 258]},
+    ], now_ms=1100, frame=frame, direct_tracking=True)
+    assert st_other[0]["track_id"] != 1
+
+
+def test_tabletop_road_detector_finds_low_contrast_car_and_skips_dark_or_yolo_covered():
+    """TabletopRoadDetector bắt được xe trắng-bạc trên nền đường sáng, bỏ qua khung tối và vùng đã có YOLO."""
+    detector = TabletopRoadDetector()
+    rois = [[[250, 40], [450, 40], [450, 440], [250, 440]], [[60, 180], [740, 180], [740, 300], [60, 300]]]
+
+    # 1) Khung hình tối (mock://droidcam) -> trả về rỗng
+    dark_frame = np.full((480, 800, 3), 18, dtype=np.uint8)
+    assert detector.detect(dark_frame, rois) == []
+
+    # 2) Nền đường trắng sa bàn với xe bạc (kém tương phản) ở [610, 205, 695, 255] và xe đen YOLO đã bắt ở [300, 90, 365, 160]
+    road_frame = np.full((480, 800, 3), 215, dtype=np.uint8)
+    # Vùng cỏ xanh bên ngoài ROI
+    road_frame[0:175, 0:245] = (40, 140, 40)
+    # Xe bạc trên đường B
+    road_frame[205:255, 610:695] = _make_textured_car(85, 50, (175, 178, 182), accent_bgr=(130, 138, 145))
+    # Xe đen trên đường A đã được YOLO bắt
+    road_frame[90:160, 300:365] = _make_textured_car(65, 70, (25, 25, 30), accent_bgr=(80, 80, 90))
+
+    found = detector.detect(road_frame, rois, exclude_boxes=[[300, 90, 365, 160]])
+    assert len(found) == 1
+    fx1, fy1, fx2, fy2 = found[0]
+    assert 595 <= fx1 <= 625 and 680 <= fx2 <= 710
+    assert 195 <= fy1 <= 215 and 245 <= fy2 <= 265

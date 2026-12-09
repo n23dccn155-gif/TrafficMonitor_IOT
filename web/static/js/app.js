@@ -579,14 +579,9 @@ class Application {
             || (this.lastSignalSentAt && Date.now() - this.lastSignalSentAt < 1000);
           if (!signalIsStale) this.signalPanel.applyServerState(data.signal);
           if (data.signal_warning) this.signalPanel.showHardwareStatus(data.signal_warning);
-          if (Array.isArray(data.live_violations) && data.live_violations.length) {
-            const byId = new Map((this.eventsManager?.events || []).map((ev) => [ev.event_id, ev]));
-            data.live_violations.forEach((ev) => {
-              if (!byId.has(ev.event_id)) byId.set(ev.event_id, ev);
-            });
-            this.player.setViolationEvents(Array.from(byId.values()));
-          }
-          this.player.setLiveFrame(data.result_age_ms > 5000 ? null : data.frame);
+          const frameWithLag = data.frame ? { ...data.frame, result_age_ms: data.result_age_ms } : null;
+          this.player.setLiveFrame(data.result_age_ms > 5000 ? null : frameWithLag);
+          this.eventsManager?.setLiveViolations?.(data.live_violations || []);
           if (data.status === "RUNNING") {
             const stats = data.frame?.detection_stats || {};
             const tracked = stats.yolo_tracks || 0;
@@ -622,7 +617,7 @@ class Application {
       }
     };
     poll();
-    this.livePollInterval = setInterval(poll, 80);  // ~12.5 Hz: giam toi da do tre hien o vuong & vi pham
+    this.livePollInterval = setInterval(poll, 60);  // ~16.6 Hz: giam toi da do tre hien o vuong & xe chay nhanh
   }
 
   stopLivePolling(keepServerDriven = false) {

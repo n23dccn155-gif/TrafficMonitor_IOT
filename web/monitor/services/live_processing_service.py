@@ -24,8 +24,10 @@ from .arduino_signal_service import ArduinoSignalService
 from .evidence_service import render_violation_evidence_from_frame
 from .live_signal_timer import LiveSignalTimer, parse_signal_config
 from .input_optimizer import (
-    LIVE_SMOOTH_ALPHA, MAX_CPU_IMGSZ, TrackFilter, adaptive_imgsz, box_in_roi,
-    box_to_frame, roi_rect, scene_polygons, yolo_input_size,
+    LIVE_DETECT_CLASSES, LIVE_NEW_TRACK_CONF, LIVE_SMOOTH_ALPHA, MAX_CPU_IMGSZ,
+    TABLETOP_PROXY_CLASSES, VEHICLE_CLASSES, TabletopRoadDetector, TrackFilter,
+    adaptive_imgsz, box_in_roi, box_to_frame, is_usable_tabletop_proxy_box,
+    roi_rect, scene_polygons, yolo_input_size,
 )
 
 TRACKER_CONFIG = str(Path(__file__).with_name("bytetrack_live.yaml"))
@@ -280,7 +282,7 @@ class LiveProcessingManager:
                 "signal": timer.state(now_ms) if timer else None,
                 "signal_warning": self.signal_warning,
                 "event_count": self.event_count,
-                "live_violations": list(self.live_violations[-50:]),
+                "live_violations": list(self.live_violations[-200:]),
                 "frame": self.latest_tracks,
                 "camera": camera_status,
                 "detector_warning": model_error,
@@ -300,12 +302,40 @@ class LiveProcessingManager:
                 timeline,
                 rule_run_id=run_id,
                 wrong_way_min_frames=2,
-                wrong_way_min_displacement_px=15.0,
+                wrong_way_min_displacement_px=22.0,
+                wrong_way_angle_threshold_deg=115.0,
+                wrong_way_max_gap_ms=2000,
+                wrong_way_forward_jitter_px=4.0,
+                wrong_way_max_history_points=60,
+                wrong_way_center_fallback=True,
+                wrong_way_region_hysteresis_px=6.0,
+                wrong_way_min_center_displacement_px=18.0,
+                wrong_way_max_stationary_iou=0.72,
+                wrong_way_max_step_px=260.0,
                 lane_min_frames=2,
+                lane_buffer_distance_px=8.0,
+                lane_max_gap_ms=2000,
+                lane_center_fallback=True,
+                lane_min_center_displacement_px=18.0,
+                lane_max_stationary_iou=0.72,
+                lane_max_step_px=260.0,
+                red_light_max_gap_ms=2200,
+                red_light_min_penetration_px=8.0,
+                red_light_allow_opposite_lane_entry=True,
+                red_light_stop_line_margin_px=18.0,
+                red_light_min_center_displacement_px=16.0,
+                red_light_max_stationary_iou=0.75,
+                red_light_max_step_px=260.0,
+                red_light_require_same_road_destination=True,
                 max_frame_gap=2,
+                rearm_cooldown_ms=8000,
             )
             run_record = RuleRunRecord.objects.create(rule_run_id=run_id, scene_config=scene_record)
-            track_filter = TrackFilter(min_frames=2, smooth_points=1, smooth_alpha=LIVE_SMOOTH_ALPHA)
+            track_filter = TrackFilter(
+                min_frames=2, smooth_points=1, smooth_alpha=LIVE_SMOOTH_ALPHA,
+                new_track_conf=LIVE_NEW_TRACK_CONF,
+            )
+            road_detector = TabletopRoadDetector()
             roi_cache = {}  # kích thước frame -> (polygons, rect); camera có thể đổi độ phân giải khi nối lại
             last_roi_size = None
             start_ms = self._start_monotonic_ms
@@ -359,6 +389,7 @@ class LiveProcessingManager:
                 without_track_id = 0
                 rejected_box_count = 0
                 unconfirmed_count = 0
+                surface_detection_count = 0
                 inference_ms = 0
                 model_backend = ""
                 if self._model_ready.is_set():
@@ -386,6 +417,7 @@ class LiveProcessingManager:
                         else adaptive_imgsz(yolo_width, yolo_height, max_side=MAX_CPU_IMGSZ)
                     )
                     yolo_frame = cv2.resize(source_frame[ry1:ry2, rx1:rx2], yolo_size, interpolation=cv2.INTER_AREA)
+                    detect_classes = LIVE_DETECT_CLASSES if roi_polygons else list(VEHICLE_CLASSES)
                     try:
                         infer_started = time.perf_counter()
                         with self._model_lock:
@@ -393,7 +425,7 @@ class LiveProcessingManager:
                                 break
                             if use_direct:
                                 result = model.predict(
-                                    yolo_frame, classes=[2, 3, 5, 7], conf=DETECT_CONF,
+                                    yolo_frame, classes=detect_classes, conf=DETECT_CONF,
                                     imgsz=imgsz, agnostic_nms=True, device=device, verbose=False,
                                 )[0]
                             else:
@@ -402,7 +434,7 @@ class LiveProcessingManager:
                                         tracker.reset()
                                     model_reset = True
                                 result = model.track(
-                                    yolo_frame, persist=True, tracker=TRACKER_CONFIG, classes=[2, 3, 5, 7],
+                                    yolo_frame, persist=True, tracker=TRACKER_CONFIG, classes=detect_classes,
                                     conf=DETECT_CONF, imgsz=imgsz, agnostic_nms=True, device=device, verbose=False,
                                 )[0]
                         inference_ms = round((time.perf_counter() - infer_started) * 1000)
@@ -416,23 +448,50 @@ class LiveProcessingManager:
                         if boxes is not None:
                             for box in boxes:
                                 yolo_box = [int(round(v)) for v in box.xyxy[0].tolist()]
-                                if not is_usable_vehicle_box(yolo_box, yolo_width, yolo_height):
-                                    rejected_box_count += 1
-                                    continue
+                                cls_id = int(box.cls.item())
+                                conf = float(box.conf.item())
+                                if cls_id in TABLETOP_PROXY_CLASSES:
+                                    if not roi_polygons or not is_usable_tabletop_proxy_box(
+                                        yolo_box, yolo_width, yolo_height, conf
+                                    ):
+                                        rejected_box_count += 1
+                                        continue
+                                    vehicle_type = "car"
+                                else:
+                                    if not is_usable_vehicle_box(yolo_box, yolo_width, yolo_height):
+                                        rejected_box_count += 1
+                                        continue
+                                    vehicle_type = result.names[cls_id]
                                 mapped_box = box_to_frame(yolo_box, yolo_size, roi)
                                 x1, y1, x2, y2 = mapped_box
                                 point = [(x1 + x2) // 2, y2]
                                 if not box_in_roi(mapped_box, roi_polygons):
-                                    # Cả đáy và tâm thân xe đều nằm ngoài mọi vùng hướng/nút giao.
+                                    # Đáy, tâm và các điểm 1/4 thân xe đều nằm ngoài mọi vùng đường/nút giao.
                                     rejected_box_count += 1
                                     continue
                                 raw_id = None if (use_direct or box.id is None) else int(box.id.item())
                                 frame_detections.append({
                                     "raw_id": raw_id,
-                                    "vehicle_type": result.names[int(box.cls.item())],
-                                    "class_confidence": float(box.conf.item()),
+                                    "vehicle_type": vehicle_type,
+                                    "class_confidence": conf,
                                     "bbox_xyxy": mapped_box,
                                     "point": point,
+                                })
+                        if roi_polygons:
+                            surface_boxes = road_detector.detect(
+                                source_frame,
+                                roi_polygons,
+                                exclude_boxes=[d["bbox_xyxy"] for d in frame_detections],
+                            )
+                            surface_detection_count = len(surface_boxes)
+                            for sbox in surface_boxes:
+                                frame_detections.append({
+                                    "raw_id": None,
+                                    "vehicle_type": "car",
+                                    "class_confidence": LIVE_NEW_TRACK_CONF,
+                                    "bbox_xyxy": sbox,
+                                    "point": [(sbox[0] + sbox[2]) // 2, sbox[3]],
+                                    "detector": "surface",
                                 })
                         # Một lần cho cả frame: gán/ghép ID trực tiếp từ Frame 1 khi use_direct=True.
                         states = track_filter.update_frame(
@@ -453,6 +512,9 @@ class LiveProcessingManager:
                                 if not use_direct:
                                     yolo_detections.append(displayed)
                                     continue
+                                if detection.get("detector") == "surface":
+                                    # Box bổ trợ mặt đường phải ổn định >= 2 frame mới hiển thị để tránh tay người quơ qua sa bàn.
+                                    continue
                             yolo_tracks.append({
                                 "track_id": state["track_id"],  # ổn định ngay từ Frame 1
                                 "track_source": "yolo",
@@ -463,6 +525,7 @@ class LiveProcessingManager:
                                 "trajectory_xy": state["trajectory_xy"],
                                 "velocity_px_per_ms": state.get("velocity_px_per_ms", [0.0, 0.0]),
                                 "confirmed": bool(state["confirmed"]),
+                                "track_quality": "confirmed" if state["confirmed"] else "tentative",
                                 "observation_kind": "detection",
                             })
                     except Exception as exc:
@@ -471,13 +534,18 @@ class LiveProcessingManager:
                             self._model_error = str(exc)
                             self._model = None
                 tracks = yolo_tracks + track_filter.coasted_tracks(
-                    timestamp_ms, frame_size=processing_size, roi_polygons=roi_polygons,
+                    timestamp_ms,
+                    frame_size=processing_size,
+                    roi_polygons=roi_polygons,
+                    frame=source_frame,
+                    active_boxes=[t["bbox_xyxy"] for t in yolo_tracks],
                 )
                 frame_data = {
                     "camera_id": "CAM_01", "frame_index": frame_index,
                     "segment_id": f"seg{segment_index}",
                     "video_timestamp_ms": timestamp_ms, "processing_size": [width, height],
                     "inference_ms": inference_ms,
+                    "frame_age_ms": frame_age_ms,
                     "roi_xyxy": list(roi),
                     "tracks": tracks,
                     "yolo_detections": yolo_detections,
@@ -486,6 +554,7 @@ class LiveProcessingManager:
                         "without_track_id": without_track_id,
                         "rejected_boxes": rejected_box_count,
                         "unconfirmed_tracks": unconfirmed_count,
+                        "surface_detections": surface_detection_count,
                         "motion_tracks": 0,
                         "yolo_tracks": len(yolo_tracks),
                         "yolo_detections": len(yolo_detections),
@@ -503,8 +572,7 @@ class LiveProcessingManager:
                     # to flashing yellow while YOLO was processing this frame.
                     enforcement_paused = (self.signal_timer.paused or
                                           timeline.get_phase_at(timestamp_ms) == "ALL_YELLOW")
-                    rule_frame = dict(frame_data, tracks=[t for t in tracks if t.get("confirmed", True)])
-                    events = [] if enforcement_paused else engine.process_frame(TrackFrame.from_dict(rule_frame))
+                    events = [] if enforcement_paused else engine.process_frame(TrackFrame.from_dict(frame_data))
                 current_boxes = {track["track_id"]: track["bbox_xyxy"] for track in tracks}
                 if events:
                     known_ids = {item["event_id"] for item in self.live_violations}

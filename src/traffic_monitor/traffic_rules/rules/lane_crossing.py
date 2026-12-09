@@ -3,9 +3,10 @@ Detects vehicles encroaching across the center_boundary between two opposing dir
 """
 from __future__ import annotations
 
+import math
 from typing import Optional
 
-from ..geometry import point_in_polygon, point_to_segment_distance, scale_bbox, scale_point
+from ..geometry import bbox_center, bbox_iou, point_in_polygon, point_to_segment_distance, scale_bbox, scale_point
 from ..schemas import SceneConfig, SignalTimeline, TrackFrame, TrackObservation, ViolationEvent
 from .base import BaseRule, RuleState
 
@@ -17,11 +18,36 @@ class LaneEncroachmentRule(BaseRule):
         buffer_distance_px: float = 8.0,
         min_consecutive_frames: int = 3,
         max_frame_gap: int = 1,
+        max_gap_ms: Optional[int] = None,
+        center_fallback: bool = False,
+        min_center_displacement_px: float = 0.0,
+        max_stationary_iou: Optional[float] = None,
+        max_step_px: Optional[float] = None,
+        rearm_cooldown_ms: Optional[int] = None,
     ):
-        super().__init__("lane_encroachment", rule_run_id)
+        super().__init__("lane_encroachment", rule_run_id, rearm_cooldown_ms=rearm_cooldown_ms)
         self.buffer_distance_px = buffer_distance_px
         self.min_consecutive_frames = min_consecutive_frames
         self.max_frame_gap = max(1, int(max_frame_gap))
+        self.max_gap_ms = max_gap_ms
+        self.center_fallback = bool(center_fallback)
+        self.min_center_displacement_px = float(min_center_displacement_px)
+        self.max_stationary_iou = max_stationary_iou
+        self.max_step_px = max_step_px
+
+    @staticmethod
+    def _match_region(pt, bbox, scene: SceneConfig, center_fallback: bool):
+        for r_key, road in scene.roads.items():
+            for region in road.direction_regions:
+                if point_in_polygon(pt, region.polygon):
+                    return r_key, region
+        if center_fallback:
+            ctr = [(bbox[0] + bbox[2]) // 2, (bbox[1] + bbox[3]) // 2]
+            for r_key, road in scene.roads.items():
+                for region in road.direction_regions:
+                    if point_in_polygon(ctr, region.polygon):
+                        return r_key, region
+        return None, None
 
     def evaluate(
         self,
@@ -32,6 +58,21 @@ class LaneEncroachmentRule(BaseRule):
     ) -> Optional[ViolationEvent]:
         key = (frame.segment_id, observation.track_id)
         if self.is_locked(frame.segment_id, observation.track_id):
+            if self.rearm_cooldown_ms is None or observation.observation_kind != "detection":
+                return None
+            pt = scale_point(observation.ground_point_xy, frame.processing_size, scene.reference_size)
+            bbox = scale_bbox(observation.bbox_xyxy, frame.processing_size, scene.reference_size)
+            hist = self._track_history.get(key)
+            if scene.intersection_polygon and point_in_polygon(pt, scene.intersection_polygon):
+                compliant = True
+            else:
+                r_key, reg = self._match_region(pt, bbox, scene, self.center_fallback)
+                if reg is None or hist is None or r_key != hist.get("road_key") or reg.id == hist.get("origin_region_id"):
+                    compliant = True
+                else:
+                    compliant = False
+            if self.try_rearm(frame.segment_id, observation.track_id, frame.video_timestamp_ms, compliant):
+                self._track_history.pop(key, None)
             return None
 
         if observation.observation_kind != "detection":
@@ -46,40 +87,64 @@ class LaneEncroachmentRule(BaseRule):
             return None
 
         # Find which region the point is currently in
-        current_region = None
-        current_road_key = None
-        for r_key, road in scene.roads.items():
-            for region in road.direction_regions:
-                if point_in_polygon(pt, region.polygon):
-                    current_region = region
-                    current_road_key = r_key
-                    break
-            if current_region:
-                break
+        current_road_key, current_region = self._match_region(pt, bbox, scene, self.center_fallback)
 
         if current_region is None:
             self._track_history.pop(key, None)
             return None
 
         hist = self._track_history.get(key)
-        if hist is not None and not (1 <= frame.frame_index - hist["last_frame_index"] <= self.max_frame_gap):
-            self._track_history.pop(key, None)
-            hist = None
+        if hist is not None:
+            if self.max_gap_ms is not None:
+                prev_ms = hist.get("last_ms", frame.video_timestamp_ms)
+                delta_ms = frame.video_timestamp_ms - prev_ms
+                if frame.frame_index < hist["last_frame_index"] or not (0 <= delta_ms <= self.max_gap_ms):
+                    self._track_history.pop(key, None)
+                    hist = None
+            elif not (1 <= frame.frame_index - hist["last_frame_index"] <= self.max_frame_gap):
+                self._track_history.pop(key, None)
+                hist = None
+        if hist is not None and self.max_step_px is not None:
+            prev_pt = hist.get("prev_pt")
+            if prev_pt is not None and math.hypot(pt[0] - prev_pt[0], pt[1] - prev_pt[1]) > self.max_step_px:
+                self._track_history.pop(key, None)
+                hist = None
         if hist is None or hist["road_key"] != current_road_key:
             self._track_history[key] = {
                 "origin_region_id": current_region.id,
+                "origin_bbox": bbox,
+                "origin_center": bbox_center(bbox),
+                "prev_pt": pt,
                 "road_key": current_road_key,
                 "consecutive_violation_count": 0,
                 "first_violation_ms": frame.video_timestamp_ms,
                 "first_bbox": bbox,
                 "last_frame_index": frame.frame_index,
+                "last_ms": frame.video_timestamp_ms,
             }
             return None
 
         hist["last_frame_index"] = frame.frame_index
+        hist["last_ms"] = frame.video_timestamp_ms
+        hist["prev_pt"] = pt
+
+        # Seed origin_region_id on tentative Frame 1 without counting or emitting.
+        if observation.track_quality != "confirmed":
+            return None
+
         if current_region.id == hist["origin_region_id"]:
             hist["consecutive_violation_count"] = 0
             return None
+
+        if self.min_center_displacement_px > 0.0 or self.max_stationary_iou is not None:
+            origin_ctr = hist["origin_center"]
+            cur_ctr = bbox_center(bbox)
+            if self.min_center_displacement_px > 0.0 and math.hypot(cur_ctr[0] - origin_ctr[0], cur_ctr[1] - origin_ctr[1]) < self.min_center_displacement_px:
+                hist["consecutive_violation_count"] = 0
+                return None
+            if self.max_stationary_iou is not None and bbox_iou(hist["origin_bbox"], bbox) >= self.max_stationary_iou:
+                hist["consecutive_violation_count"] = 0
+                return None
 
         road = scene.roads[current_road_key]
         if not road.center_boundary or len(road.center_boundary) < 2:
@@ -97,9 +162,15 @@ class LaneEncroachmentRule(BaseRule):
                 hist["first_bbox"] = bbox
 
             if hist["consecutive_violation_count"] >= self.min_consecutive_frames:
-                self.lock_track(frame.segment_id, observation.track_id)
+                occurrence = self.lock_track(
+                    frame.segment_id, observation.track_id, at_ms=frame.video_timestamp_ms
+                )
                 event_id = ViolationEvent.generate_id(
-                    self.rule_run_id, frame.segment_id, observation.track_id, self.rule_name
+                    self.rule_run_id,
+                    frame.segment_id,
+                    observation.track_id,
+                    self.rule_name,
+                    occurrence=occurrence,
                 )
                 reason = (
                     f"Xe ID {observation.track_id} ({observation.vehicle_type}) lấn qua vạch phân cách giữa hai chiều "

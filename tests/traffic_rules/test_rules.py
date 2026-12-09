@@ -693,3 +693,262 @@ def test_live_rule_engine_tolerates_single_dropped_frame_and_confirms_faster(sam
         )
         lane_events.extend(engine.process_frame(frame))
     assert [(e.rule_type, e.track_id) for e in lane_events] == [("lane_encroachment", 802)]
+
+
+def test_wrong_way_live_survives_dropout_jitter_edge_and_centerline(sample_scene):
+    from src.traffic_monitor.traffic_rules.rules.wrong_way import WrongWayRule
+
+    # 1) 4 dropped frames (frame_index skips 2..5 within 2000ms) still trigger on next confirmed detection
+    rule_drop = WrongWayRule(
+        "ww_drop", min_displacement_px=12.0, min_consecutive_frames=2,
+        angle_threshold_deg=115.0, max_gap_ms=2000, max_history_points=60,
+    )
+    events = []
+    for fidx, ts, y in ((0, 0, 700), (1, 100, 680), (6, 600, 660)):
+        frame = TrackFrame("CAM_01", fidx, ts, [1000, 1000], [
+            TrackObservation(track_id=901, vehicle_type="car", bbox_xyxy=[230, y - 40, 270, y], ground_point_xy=[250, y]),
+        ])
+        ev = rule_drop.evaluate(frame.tracks[0], frame, sample_scene, None)
+        if ev:
+            events.append(ev)
+    assert len(events) == 1 and events[0].rule_type == "wrong_way"
+
+    # 2) Small +3px forward bbox jitter pauses without wiping previous confirmation
+    rule_jit = WrongWayRule(
+        "ww_jit", min_displacement_px=12.0, min_consecutive_frames=2,
+        angle_threshold_deg=115.0, max_gap_ms=2000, forward_jitter_px=4.0,
+    )
+    events = []
+    for fidx, y in enumerate((700, 680, 683, 660)):
+        frame = TrackFrame("CAM_01", fidx, fidx * 100, [1000, 1000], [
+            TrackObservation(track_id=902, vehicle_type="car", bbox_xyxy=[230, y - 40, 270, y], ground_point_xy=[250, y]),
+        ])
+        ev = rule_jit.evaluate(frame.tracks[0], frame, sample_scene, None)
+        if ev:
+            events.append(ev)
+    assert len(events) == 1
+
+    # 3a) Bottom point slightly outside left border (-5px) still matches via bbox center fallback
+    rule_edge = WrongWayRule(
+        "ww_edge", min_displacement_px=12.0, min_consecutive_frames=2,
+        angle_threshold_deg=115.0, max_gap_ms=2000, center_fallback=True, region_hysteresis_px=6.0,
+    )
+    events = []
+    for fidx, (x, y) in enumerate(((10, 700), (-5, 685), (-2, 665))):
+        frame = TrackFrame("CAM_01", fidx, fidx * 100, [1000, 1000], [
+            TrackObservation(track_id=903, vehicle_type="car", bbox_xyxy=[x - 15, y - 40, x + 25, y], ground_point_xy=[x, y]),
+        ])
+        ev = rule_edge.evaluate(frame.tracks[0], frame, sample_scene, None)
+        if ev:
+            events.append(ev)
+    assert len(events) == 1
+
+    # 3b) Centerline wobble (+3px into A2 across x=500) preserves A1 region via hysteresis
+    events = []
+    for fidx, (x, y) in enumerate(((497, 700), (503, 685), (498, 665))):
+        frame = TrackFrame("CAM_01", fidx, fidx * 100, [1000, 1000], [
+            TrackObservation(track_id=904, vehicle_type="car", bbox_xyxy=[x - 20, y - 40, x + 20, y], ground_point_xy=[x, y]),
+        ])
+        ev = rule_edge.evaluate(frame.tracks[0], frame, sample_scene, None)
+        if ev:
+            events.append(ev)
+    assert len(events) == 1
+
+
+def test_red_light_opposite_lane_wrong_way_penetration_and_rearm(sample_scene):
+    """Wrong-way car running red across extended stop line triggers both wrong_way & red_light;
+    parked car jittering across stop line triggers 0 events."""
+    timeline = SignalTimeline(
+        timeline_id="tl_ww_rl", version=1, video_id="live", mode="live",
+        changes=[
+            SignalChange(at_video_ms=0, phase="B_GREEN", seq=1),
+            SignalChange(at_video_ms=2000, phase="A_GREEN", seq=2),
+        ],
+    )
+    engine = RuleEngine(
+        scene=sample_scene, timeline=timeline, rule_run_id="live_combo",
+        wrong_way_min_frames=2, wrong_way_min_displacement_px=12.0,
+        wrong_way_max_gap_ms=2000, red_light_max_gap_ms=2200,
+        red_light_min_penetration_px=8.0, red_light_allow_opposite_lane_entry=True,
+        red_light_stop_line_margin_px=18.0, rearm_cooldown_ms=8000,
+    )
+    # Track 1 drives wrong-way UP in A1 (x=250) past y=700 (extended stop_A2!) while phase is B_GREEN (Road A is RED).
+    # First frame is tentative (seeds history without emitting), subsequent confirmed frames emit wrong_way + red_light!
+    events = []
+    for fidx, (y, qual) in enumerate(((735, "tentative"), (715, "confirmed"), (685, "confirmed"), (660, "confirmed"))):
+        frame = TrackFrame("CAM_01", fidx, fidx * 100, [1000, 1000], [
+            TrackObservation(track_id=1, vehicle_type="car", bbox_xyxy=[230, y - 40, 270, y], ground_point_xy=[250, y], track_quality=qual),
+        ])
+        if fidx == 0:
+            assert engine.process_frame(frame) == []
+            continue
+        events.extend(engine.process_frame(frame))
+    types = {e.rule_type for e in events}
+    assert types == {"wrong_way", "red_light"}
+
+    # Parked car jittering +-2px across stop_A1 (y=300) while A is RED -> 0 events!
+    parked_events = []
+    for fidx, y in enumerate((299, 301, 299, 302, 299)):
+        frame = TrackFrame("CAM_01", 20 + fidx, 500 + fidx * 100, [1000, 1000], [
+            TrackObservation(track_id=2, vehicle_type="car", bbox_xyxy=[230, y - 40, 270, y], ground_point_xy=[250, y]),
+        ])
+        parked_events.extend(engine.process_frame(frame))
+    assert not any(e.rule_type == "red_light" for e in parked_events)
+
+    # Slow creeping car crosses y=300 gradually -> only triggers once penetration hits >= 8px (y=309)
+    creep_events = []
+    for fidx, y in enumerate((298, 301, 304, 309)):
+        frame = TrackFrame("CAM_01", 25 + fidx, 600 + fidx * 100, [1000, 1000], [
+            TrackObservation(track_id=20, vehicle_type="car", bbox_xyxy=[230, y - 40, 270, y], ground_point_xy=[250, y]),
+        ])
+        evs = engine.process_frame(frame)
+        if fidx < 3:
+            assert not any(e.rule_type == "red_light" for e in evs)
+        creep_events.extend(evs)
+    assert len([e for e in creep_events if e.rule_type == "red_light"]) == 1
+
+    # Exiting car (going UP legally out of intersection across stop_A1 while A is RED) -> 0 events
+    exit_events = []
+    for fidx, y in enumerate((320, 280, 250)):
+        frame = TrackFrame("CAM_01", 30 + fidx, 1000 + fidx * 100, [1000, 1000], [
+            TrackObservation(track_id=3, vehicle_type="car", bbox_xyxy=[230, y - 40, 270, y], ground_point_xy=[250, y]),
+        ])
+        exit_events.extend(engine.process_frame(frame))
+    assert not any(e.rule_type == "red_light" for e in exit_events)
+
+    # Car 4 crosses stop_A1 during A_GREEN, reverses behind it, then runs RED -> permitted flag cleared & caught!
+    timeline_swap = SignalTimeline(
+        timeline_id="tl_swap", version=1, video_id="live", mode="live",
+        changes=[SignalChange(at_video_ms=0, phase="A_GREEN", seq=1), SignalChange(at_video_ms=1000, phase="B_GREEN", seq=2)],
+    )
+    from src.traffic_monitor.traffic_rules.rules.red_light import RedLightRule
+    rl = RedLightRule("rl_reverse_reset", min_penetration_px=8.0)
+    green_then_red = [
+        (0, 290), (200, 315),   # crosses on A_GREEN
+        (1100, 280),            # reverses >= 15px behind cross_pt -> clears permitted flag
+        (1300, 320),            # runs RED on B_GREEN -> must trigger red_light!
+    ]
+    rl_events = []
+    for fidx, (ts, y) in enumerate(green_then_red):
+        frame = TrackFrame("CAM_01", fidx, ts, [1000, 1000], [
+            TrackObservation(track_id=4, vehicle_type="car", bbox_xyxy=[230, y - 40, 270, y], ground_point_xy=[250, y]),
+        ])
+        ev = rl.evaluate(frame.tracks[0], frame, sample_scene, timeline_swap)
+        if ev:
+            rl_events.append(ev)
+    assert len(rl_events) == 1
+
+    # Rearm cooldown: track 1 returns to legal driving / intersection for >= 8000ms, then runs red again -> _2 event_id
+    for fidx, (ts, y) in enumerate(((1000, 500), (9500, 280))):  # inside intersection [400..600], then before stop_A1
+        frame = TrackFrame("CAM_01", 40 + fidx, ts, [1000, 1000], [
+            TrackObservation(track_id=1, vehicle_type="car", bbox_xyxy=[230, y - 40, 270, y], ground_point_xy=[250, y]),
+        ])
+        engine.process_frame(frame)
+    timeline.changes.append(SignalChange(at_video_ms=9400, phase="B_GREEN", seq=3))
+    frame_re = TrackFrame("CAM_01", 42, 9700, [1000, 1000], [
+        TrackObservation(track_id=1, vehicle_type="car", bbox_xyxy=[230, 285, 270, 325], ground_point_xy=[250, 325]),
+    ])
+    second_evs = engine.process_frame(frame_re)
+    assert any(e.rule_type == "red_light" and e.event_id.endswith("_red_light_2") for e in second_evs)
+
+
+def test_lane_encroachment_live_preserves_origin_across_dropout(sample_scene):
+    from src.traffic_monitor.traffic_rules.rules.lane_crossing import LaneEncroachmentRule
+
+    rule = LaneEncroachmentRule("lane_ms", buffer_distance_px=5.0, min_consecutive_frames=2, max_gap_ms=2000)
+    events = []
+    # Origin in A1 (x=480), crosses to x=512, drops 4 frames (400ms < 2000ms), seen at x=515 -> triggers,
+    # then returns legally to x=480 -> does NOT false-trigger in reverse.
+    for fidx, ts, x in ((0, 0, 480), (1, 100, 512), (6, 600, 515), (7, 700, 480), (8, 800, 470)):
+        frame = TrackFrame("CAM_01", fidx, ts, [1000, 1000], [
+            TrackObservation(track_id=950, vehicle_type="car", bbox_xyxy=[x - 15, 110, x + 15, 150], ground_point_xy=[x, 150]),
+        ])
+        ev = rule.evaluate(frame.tracks[0], frame, sample_scene, None)
+        if ev:
+            events.append(ev)
+    assert len(events) == 1
+    assert "từ vùng A1" in events[0].reason
+
+
+def test_live_stationary_and_teleport_guards_prevent_false_violations(sample_scene):
+    """Xe đứng yên chỉ rung cạnh bbox 14px hoặc nhảy chéo đường -> tuyệt đối 0 vi phạm giả;
+    xe chạy thật vẫn bắt nhanh."""
+    timeline = SignalTimeline(
+        timeline_id="tl_guards", version=1, video_id="live", mode="live",
+        changes=[SignalChange(at_video_ms=0, phase="B_GREEN", seq=1)],  # A là ĐỎ
+    )
+    engine = RuleEngine(
+        scene=sample_scene,
+        timeline=timeline,
+        rule_run_id="live_guards",
+        wrong_way_min_frames=2,
+        wrong_way_min_displacement_px=22.0,
+        wrong_way_angle_threshold_deg=115.0,
+        wrong_way_max_gap_ms=2000,
+        wrong_way_forward_jitter_px=4.0,
+        wrong_way_max_history_points=60,
+        wrong_way_center_fallback=True,
+        wrong_way_region_hysteresis_px=6.0,
+        wrong_way_min_center_displacement_px=18.0,
+        wrong_way_max_stationary_iou=0.72,
+        wrong_way_max_step_px=260.0,
+        lane_min_frames=2,
+        lane_buffer_distance_px=8.0,
+        lane_max_gap_ms=2000,
+        lane_center_fallback=True,
+        lane_min_center_displacement_px=18.0,
+        lane_max_stationary_iou=0.72,
+        lane_max_step_px=260.0,
+        red_light_max_gap_ms=2200,
+        red_light_min_penetration_px=8.0,
+        red_light_allow_opposite_lane_entry=True,
+        red_light_stop_line_margin_px=18.0,
+        red_light_min_center_displacement_px=16.0,
+        red_light_max_stationary_iou=0.75,
+        red_light_max_step_px=260.0,
+        red_light_require_same_road_destination=True,
+        max_frame_gap=2,
+        rearm_cooldown_ms=8000,
+    )
+
+    # 1) Xe đỗ gần vạch dừng / vạch vàng A1/A2, cạnh đáy rung tới 14px nhưng tâm giữ cố định (y=195..209 -> IoU >= 0.78)
+    stationary_boxes = [
+        ([230, 140, 290, 290], [260, 290]),
+        ([230, 142, 290, 304], [260, 304]),  # đáy trượt 14px qua stop_A1 (y=300), tâm chỉ nhích 8px
+        ([232, 139, 292, 289], [262, 289]),
+        ([228, 143, 288, 305], [258, 305]),
+    ]
+    for fidx, (bbox, pt) in enumerate(stationary_boxes):
+        ev = engine.process_frame(TrackFrame("CAM_01", fidx, fidx * 100, [1000, 1000], [
+            TrackObservation(track_id=101, vehicle_type="car", bbox_xyxy=bbox, ground_point_xy=pt),
+        ]))
+        assert ev == []
+
+    # 2) Track đỗ ở đỉnh Road A rồi dịch chuyển chéo đường sang điểm ngoài Road A (> 260px hoặc ngoài hướng Road A) -> 0 red_light Road A
+    teleport_seq = [
+        ([450, 80, 520, 150], [485, 150]),
+        ([452, 82, 522, 152], [487, 152]),
+        ([800, 350, 880, 410], [840, 410]),
+    ]
+    for fidx, (bbox, pt) in enumerate(teleport_seq):
+        ev = engine.process_frame(TrackFrame("CAM_01", 20 + fidx, 1000 + fidx * 100, [1000, 1000], [
+            TrackObservation(track_id=102, vehicle_type="car", bbox_xyxy=bbox, ground_point_xy=pt),
+        ]))
+        assert ev == []
+
+    # 3) Xe thật sự chạy vượt đèn đỏ / ngược chiều / lấn vạch -> bắt đủ và nhanh!
+    moving_events = []
+    # Ngược chiều ở A1 (760 -> 720 -> 680 -> 645) cắt qua stop_A2 (y=700)
+    for fidx, y in enumerate((760, 725, 690, 650)):
+        moving_events.extend(engine.process_frame(TrackFrame("CAM_01", 40 + fidx, 2000 + fidx * 100, [1000, 1000], [
+            TrackObservation(track_id=103, vehicle_type="car", bbox_xyxy=[230, y - 40, 270, y], ground_point_xy=[250, y]),
+        ])))
+    assert {e.rule_type for e in moving_events} == {"wrong_way", "red_light"}
+
+    # Lấn vạch thật ở Road A (tâm dịch chuyển > 40px từ A1 x=475 sang A2 x=520)
+    lane_events = []
+    for fidx, x in enumerate((475, 515, 525)):
+        lane_events.extend(engine.process_frame(TrackFrame("CAM_01", 50 + fidx, 3000 + fidx * 100, [1000, 1000], [
+            TrackObservation(track_id=104, vehicle_type="car", bbox_xyxy=[x - 18, 120, x + 18, 160], ground_point_xy=[x, 160]),
+        ])))
+    assert any(e.rule_type == "lane_encroachment" for e in lane_events)

@@ -46,13 +46,13 @@ def line_segment_intersection(
     return _ccw(A, C, D) != _ccw(B, C, D) and _ccw(A, B, C) != _ccw(A, B, D)
 
 
-def segment_intersection_fraction(
+def line_intersection_fraction(
     p1: List[int] | Tuple[float, float],
     p2: List[int] | Tuple[float, float],
     q1: List[int] | Tuple[float, float],
     q2: List[int] | Tuple[float, float],
-) -> Optional[float]:
-    """Return where p1->p2 meets q1->q2, as a fraction of the first segment."""
+) -> Optional[Tuple[float, float]]:
+    """Return (t, u) where segment p1->p2 meets line through q1->q2 if 0 <= t <= 1."""
     rx, ry = p2[0] - p1[0], p2[1] - p1[1]
     sx, sy = q2[0] - q1[0], q2[1] - q1[1]
     denominator = rx * sy - ry * sx
@@ -61,8 +61,21 @@ def segment_intersection_fraction(
     dx, dy = q1[0] - p1[0], q1[1] - p1[1]
     t = (dx * sy - dy * sx) / denominator
     u = (dx * ry - dy * rx) / denominator
-    if 0 <= t <= 1 and 0 <= u <= 1:
-        return t
+    if 0.0 <= t <= 1.0:
+        return (t, u)
+    return None
+
+
+def segment_intersection_fraction(
+    p1: List[int] | Tuple[float, float],
+    p2: List[int] | Tuple[float, float],
+    q1: List[int] | Tuple[float, float],
+    q2: List[int] | Tuple[float, float],
+) -> Optional[float]:
+    """Return where p1->p2 meets q1->q2, as a fraction of the first segment."""
+    hit = line_intersection_fraction(p1, p2, q1, q2)
+    if hit is not None and 0.0 <= hit[1] <= 1.0:
+        return hit[0]
     return None
 
 
@@ -129,3 +142,26 @@ def scale_bbox(
         int(bbox[2] * scale_x),
         int(bbox[3] * scale_y),
     ]
+
+
+def bbox_center(bbox: List[int] | Tuple[float, float, float, float]) -> Tuple[float, float]:
+    """Return (cx, cy) center of bounding box [x1, y1, x2, y2]."""
+    return ((float(bbox[0]) + float(bbox[2])) * 0.5, (float(bbox[1]) + float(bbox[3])) * 0.5)
+
+
+def bbox_iou(
+    a: Optional[List[int] | Tuple[float, float, float, float]],
+    b: Optional[List[int] | Tuple[float, float, float, float]],
+) -> float:
+    """Intersection-over-Union of two [x1, y1, x2, y2] bounding boxes."""
+    if not a or not b or len(a) < 4 or len(b) < 4:
+        return 0.0
+    ix1, iy1 = max(float(a[0]), float(b[0])), max(float(a[1]), float(b[1]))
+    ix2, iy2 = min(float(a[2]), float(b[2])), min(float(a[3]), float(b[3]))
+    inter = max(0.0, ix2 - ix1) * max(0.0, iy2 - iy1)
+    if inter <= 0.0:
+        return 0.0
+    area_a = max(0.0, float(a[2]) - float(a[0])) * max(0.0, float(a[3]) - float(a[1]))
+    area_b = max(0.0, float(b[2]) - float(b[0])) * max(0.0, float(b[3]) - float(b[1]))
+    union = area_a + area_b - inter
+    return inter / union if union > 0.0 else 0.0

@@ -106,4 +106,11 @@ const staticPrediction = player._leadBbox(
 );
 assert.deepEqual(staticPrediction, [100, 100, 140, 140]);
 
+// Visual-tracked prediction must also lead forward using total lag (inference + frame_age + result_age)
+const visualPrediction = player._leadBbox(
+  { bbox_xyxy: [100, 100, 140, 140], velocity_px_per_ms: [0.5, 0.0], observation_kind: "prediction", visual_tracked: true },
+  { inference_ms: 100, frame_age_ms: 40, result_age_ms: 30, processing_size: [320, 240] }
+);
+assert.ok(visualPrediction[0] > 140 && visualPrediction[2] > 180, "visual_tracked prediction should lead with full lag");
+
 console.log("live overlay mapping, opacity and detection boxes OK");

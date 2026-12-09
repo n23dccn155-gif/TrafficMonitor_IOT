@@ -30,17 +30,36 @@ LIVE_SMOOTH_ALPHA = 0.78    # EMA nhanh cho live: lọc rung nhẹ nhưng không
 NEW_TRACK_CONF = 0.20       # ngưỡng tối thiểu để detection mới tự khởi tạo track trực tiếp
 TRAJECTORY_POINTS = 60
 FORGET_AFTER_FRAMES = 300   # quên track đã mất quá lâu để bộ nhớ không tăng mãi
-STITCH_MAX_GAP_MS = 3000    # track mất lâu hơn mức này thì không nối ID nữa
-BRIDGE_MAX_GAP_MS = 800     # cửa sổ nối box rớt conf (raw_id is None)
-COAST_MOVING_MS = 1200      # giữ nhãn hiển thị khi xe đang chạy bị rớt frame
+STITCH_MAX_GAP_MS = 4000    # track mất lâu hơn mức này thì không nối ID nữa
+BRIDGE_MAX_GAP_MS = 1200    # cửa sổ nối box rớt conf (raw_id is None)
+COAST_MOVING_MS = 1600      # giữ nhãn hiển thị khi xe đang chạy bị rớt frame
 COAST_STATIC_MS = 2000      # giữ nhãn hiển thị khi xe đứng yên (chờ đèn đỏ) bị rớt frame
 COAST_STATIC_SPEED = 0.03   # px/ms (~30 px/s) -> coi là xe đứng yên
-COAST_VELOCITY_DECAY = 0.65 # giảm chấn vận tốc mỗi frame rớt để box không trôi xa
+COAST_VELOCITY_DECAY = 0.82 # giảm chấn vận tốc mỗi frame rớt để box không tụt xa
 STICKY_CLASS_MIN_AGE = 3    # chốt nhãn loại xe sau N lần thấy để không nhấp nháy car/truck
 STITCH_MIN_PX = 45.0        # bán kính nối ID tối thiểu quanh vị trí dự đoán
 MIN_VELOCITY_DT_MS = 25     # bỏ qua chênh lệch thời gian quá nhỏ (jitter timestamp)
-VELOCITY_EMA_ALPHA = 0.4    # làm mượt vận tốc để box giật không kéo điểm dự đoán
+VELOCITY_EMA_ALPHA = 0.65   # làm mượt vận tốc phản ứng nhanh khi xe vọt ga hoặc cua gấp
 MAX_VELOCITY_PX_PER_MS = 2.0  # kẹp biên vận tốc (px/ms), tránh nhảy cóc phi thực tế
+
+VISUAL_TRACK_SCALE = 0.25
+VISUAL_TRACK_MIN_SCORE = 0.68
+VISUAL_TRACK_MAX_APPEARANCE_DIST = 0.35
+VISUAL_TRACK_MAX_IOU_ACTIVE = 0.25
+VISUAL_TRACK_INNER_RATIO = 0.85
+
+VISUAL_STATIC_MIN_SCORE = 0.72
+VISUAL_STATIC_MIN_IOU = 0.65
+VISUAL_STATIC_MAX_APPEARANCE_DIST = 0.38
+
+ACTIVE_LOCK_GAP_MS = 600
+ACTIVE_LOCK_MIN_IOU = 0.30
+ACTIVE_LOCK_MAX_DIST_DIAG = 0.75
+ACTIVE_LOCK_MAX_APP_DIST = 0.42
+STILL_HERE_MIN_SCORE = 0.72
+OCCUPIED_SLOT_IOU = 0.25
+BURST_ACCEL_MAX_GAP_MS = 700
+BURST_ACCEL_MAX_APP_DIST = 0.28
 
 TELEPORT_MIN_PX = 120.0     # ID cũ nhảy xa hơn mức này bị coi là đã đổi chủ
 TELEPORT_DIAG_FACTOR = 3.0
@@ -58,10 +77,10 @@ APPEARANCE_WEIGHT_V = 0.4
 APPEARANCE_EMA_ALPHA = 0.2
 
 MAX_AREA_RATIO = 2.8           # box đổi diện tích quá nhiều là xe khác
-MAX_APPEARANCE_DIST = 0.50
+MAX_APPEARANCE_DIST = 0.38
 IOU_BYPASS_APPEARANCE = 0.40   # box trùng khít thì bỏ qua kiểm tra màu
 BRIDGE_MAX_AREA_RATIO = 2.2
-BRIDGE_MAX_APPEARANCE_DIST = 0.35
+BRIDGE_MAX_APPEARANCE_DIST = 0.38
 BRIDGE_MIN_IOU = 0.30
 
 _INFEASIBLE = 1e6
@@ -97,8 +116,31 @@ def _area_ratio(a, b) -> float | None:
 
 
 def _appearance_distance(a, b) -> float:
-    """Khoảng cách cosine giữa hai histogram đã chuẩn hóa L2 (0 = giống hệt)."""
-    return float(np.clip(1.0 - float(np.dot(a, b)), 0.0, 1.0))
+    """Khoảng cách ngoại hình kết hợp histogram HSV+V và màu trung bình CIE Lab."""
+    if a is None or b is None:
+        return 0.0
+    if isinstance(a, dict) and isinstance(b, dict):
+        hist_dist = float(np.clip(1.0 - float(np.dot(a["hist"], b["hist"])), 0.0, 1.0))
+        lab_a, lab_b = a.get("lab_mean"), b.get("lab_mean")
+        if lab_a is None or lab_b is None:
+            return hist_dist
+        dl = abs(float(lab_a[0]) - float(lab_b[0])) / 160.0
+        dab = math.hypot(float(lab_a[1]) - float(lab_b[1]), float(lab_a[2]) - float(lab_b[2])) / 70.0
+        lab_dist = min(1.0, max(dl, dab))
+        return float(np.clip(max(hist_dist, 0.75 * lab_dist + 0.25 * hist_dist), 0.0, 1.0))
+    vec_a = a["hist"] if isinstance(a, dict) else a
+    vec_b = b["hist"] if isinstance(b, dict) else b
+    return float(np.clip(1.0 - float(np.dot(vec_a, vec_b)), 0.0, 1.0))
+
+
+def _box_in_polygons(bbox, polygons) -> bool:
+    if not polygons:
+        return True
+    x1, y1, x2, y2 = bbox
+    cx, cy = (x1 + x2) // 2, (y1 + y2) // 2
+    bw, bh = max(1, x2 - x1), max(1, y2 - y1)
+    pts = ([cx, y2], [cx, cy], [cx, y1 + bh // 4], [x1 + bw // 4, cy], [x2 - bw // 4, cy])
+    return any(point_in_polygon(pt, poly) for pt in pts for poly in polygons)
 
 
 class TrackFilter:
@@ -137,15 +179,21 @@ class TrackFilter:
         self._frame += 1
         stale = {
             tid for tid, track in self._tracks.items()
-            if self._frame - track["last_seen"] > FORGET_AFTER_FRAMES
+            if self._frame - max(track["last_seen"], track.get("last_alive_frame", track["last_seen"])) > FORGET_AFTER_FRAMES
         }
         for tid in stale:
             del self._tracks[tid]
         self._alias = {raw: tid for raw, tid in self._alias.items() if tid not in stale}
 
+    @staticmethod
+    def _effective_last_ms(track) -> int | None:
+        if "last_ms" not in track:
+            return None
+        return max(track["last_ms"], track.get("static_confirmed_ms", track["last_ms"]))
+
     # ------------------------------------------------------------------ ngoại hình
-    def _extract_appearance(self, frame, bbox) -> np.ndarray | None:
-        """Vector 56 chiều (H x S 12x4 + V 8) của phần lõi box, chuẩn hóa L2."""
+    def _extract_appearance(self, frame, bbox) -> dict | None:
+        """Đặc trưng ngoại hình: histogram HxS + V (56 chiều) kết hợp màu trung bình CIE Lab."""
         if frame is None or bbox is None:
             return None
         frame_h, frame_w = frame.shape[:2]
@@ -162,15 +210,16 @@ class TrackFilter:
         crop = frame[iy1:iy2, ix1:ix2]
         if crop.size == 0:
             return None
-        hsv = cv2.cvtColor(crop, cv2.COLOR_BGR2HSV)
-        longest = max(hsv.shape[:2])
+        longest = max(crop.shape[:2])
         if longest > APPEARANCE_MAX_SIDE:
             scale = APPEARANCE_MAX_SIDE / longest
-            hsv = cv2.resize(
-                hsv,
-                (max(1, round(hsv.shape[1] * scale)), max(1, round(hsv.shape[0] * scale))),
+            crop = cv2.resize(
+                crop,
+                (max(1, round(crop.shape[1] * scale)), max(1, round(crop.shape[0] * scale))),
                 interpolation=cv2.INTER_AREA,
             )
+        hsv = cv2.cvtColor(crop, cv2.COLOR_BGR2HSV)
+        lab = cv2.cvtColor(crop, cv2.COLOR_BGR2LAB)
         hue, sat, val = hsv[..., 0], hsv[..., 1], hsv[..., 2]
         hs_hist, _, _ = np.histogram2d(
             hue.ravel(), sat.ravel(), bins=APPEARANCE_BINS_HS, range=[[0, 180], [0, 256]],
@@ -185,9 +234,91 @@ class TrackFilter:
             v_vector /= v_norm
         vector = np.concatenate([hs_vector * APPEARANCE_WEIGHT_HS, v_vector * APPEARANCE_WEIGHT_V])
         norm = np.linalg.norm(vector)
-        return vector / norm if norm > 0 else None
+        if norm <= 0:
+            return None
+        lab_mean = lab.reshape(-1, 3).mean(axis=0).astype(np.float32)
+        return {"hist": vector / norm, "lab_mean": lab_mean}
+
+    def _extract_template(self, frame, bbox) -> tuple[np.ndarray, float, int, int] | None:
+        """Cắt phần lõi ảnh xám thu nhỏ để bám nhanh bằng matchTemplate khi YOLO bị blur."""
+        if frame is None or bbox is None:
+            return None
+        frame_h, frame_w = frame.shape[:2]
+        x1, y1, x2, y2 = (int(round(float(v))) for v in bbox[:4])
+        x1, x2 = max(0, min(x1, frame_w)), max(0, min(x2, frame_w))
+        y1, y2 = max(0, min(y1, frame_h)), max(0, min(y2, frame_h))
+        bw, bh = x2 - x1, y2 - y1
+        if bw < 8 or bh < 8:
+            return None
+        cx, cy = (x1 + x2) / 2.0, (y1 + y2) / 2.0
+        iw, ih = bw * VISUAL_TRACK_INNER_RATIO, bh * VISUAL_TRACK_INNER_RATIO
+        ix1, iy1 = max(x1, int(round(cx - iw / 2))), max(y1, int(round(cy - ih / 2)))
+        ix2, iy2 = min(x2, int(round(cx + iw / 2))), min(y2, int(round(cy + ih / 2)))
+        crop = frame[iy1:iy2, ix1:ix2]
+        if crop.size == 0 or crop.shape[0] < 8 or crop.shape[1] < 8:
+            return None
+        gray = cv2.cvtColor(crop, cv2.COLOR_BGR2GRAY)
+        scale = min(0.5, max(VISUAL_TRACK_SCALE, 10.0 / max(1, min(gray.shape[0], gray.shape[1]))))
+        tw = max(6, round(gray.shape[1] * scale))
+        th = max(6, round(gray.shape[0] * scale))
+        tpl_gray = cv2.resize(gray, (tw, th), interpolation=cv2.INTER_AREA)
+        return tpl_gray, scale, ix1 - x1, iy1 - y1
 
     # ------------------------------------------------------------------ so khớp
+    def _match_template_patch(self, track, frame, center_bbox, pad: int) -> tuple[float, list[int]] | None:
+        """Tìm vị trí khớp nhất của mẫu ảnh xám quanh ``center_bbox`` trong biên ``pad``."""
+        tpl_pack = track.get("template")
+        if frame is None or tpl_pack is None or center_bbox is None:
+            return None
+        tpl_gray, scale, off_x, off_y = tpl_pack
+        bw = max(1, int(center_bbox[2] - center_bbox[0]))
+        bh = max(1, int(center_bbox[3] - center_bbox[1]))
+        fh, fw = frame.shape[:2]
+        sx1 = max(0, min(fw - 1, int(center_bbox[0]) - pad))
+        sy1 = max(0, min(fh - 1, int(center_bbox[1]) - pad))
+        sx2 = max(sx1 + 1, min(fw, int(center_bbox[0]) + bw + pad))
+        sy2 = max(sy1 + 1, min(fh, int(center_bbox[1]) + bh + pad))
+        search_bgr = frame[sy1:sy2, sx1:sx2]
+        if search_bgr.size == 0:
+            return None
+        search_gray = cv2.cvtColor(search_bgr, cv2.COLOR_BGR2GRAY)
+        sw = max(1, round(search_gray.shape[1] * scale))
+        sh = max(1, round(search_gray.shape[0] * scale))
+        if sw < tpl_gray.shape[1] or sh < tpl_gray.shape[0]:
+            return None
+        search_scaled = cv2.resize(search_gray, (sw, sh), interpolation=cv2.INTER_AREA)
+        res = cv2.matchTemplate(search_scaled, tpl_gray, cv2.TM_CCOEFF_NORMED)
+        _, max_val, _, max_loc = cv2.minMaxLoc(res)
+        cand_x1 = sx1 + int(round(max_loc[0] / scale)) - off_x
+        cand_y1 = sy1 + int(round(max_loc[1] / scale)) - off_y
+        cand_x1 = max(0, min(fw - bw, cand_x1))
+        cand_y1 = max(0, min(fh - bh, cand_y1))
+        cand_box = [int(cand_x1), int(cand_y1), int(min(fw, cand_x1 + bw)), int(min(fh, cand_y1 + bh))]
+        return float(max_val), cand_box
+
+    def _is_template_still_at(self, track, frame, bbox=None, pad: int = 12,
+                              min_score: float = STILL_HERE_MIN_SCORE) -> bool:
+        """Kiểm tra xe của ``track`` có vẫn đang đứng nguyên tại vị trí cũ hay đã rời đi."""
+        ref = bbox or track.get("visual_bbox") or track.get("bbox")
+        if frame is None or ref is None:
+            return False
+        tpl_pack = track.get("template")
+        track_app = track.get("appearance")
+        if tpl_pack is not None and float(np.std(tpl_pack[0])) >= 4.0:
+            hit = self._match_template_patch(track, frame, ref, pad)
+            if hit is None or hit[0] < min_score:
+                return False
+            if track_app is not None:
+                cand_app = self._extract_appearance(frame, hit[1])
+                if cand_app is not None and _appearance_distance(track_app, cand_app) > VISUAL_STATIC_MAX_APPEARANCE_DIST:
+                    return False
+            return True
+        if track_app is not None:
+            cand_app = self._extract_appearance(frame, ref)
+            if cand_app is not None and _appearance_distance(track_app, cand_app) <= 0.16:
+                return True
+        return False
+
     def _is_teleport(self, track, entry, now_ms) -> bool:
         """ByteTrack có đang dùng lại ``raw_id`` cũ cho một xe ở chỗ khác không."""
         if now_ms is None or "last_ms" not in track or entry["point"] is None:
@@ -216,57 +347,123 @@ class TrackFilter:
             return True
         return False
 
-    def _pair_cost(self, entry, track, gap_ms, strict: bool) -> float | None:
+    def _pair_cost(self, entry, track, gap_ms, strict: bool, mode: str = "stitch",
+                   track_id: int | None = None, frame=None, occupied_slots=None) -> float | None:
         """Chi phí ghép một detection với một track đã mất, ``None`` nếu không hợp lệ."""
         point, bbox = entry["point"], entry["bbox"]
         last_point, last_bbox = track.get("last_point"), track.get("bbox")
         if point is None or last_point is None:
             return None
         vx, vy = track["velocity"]
-        predicted = (last_point[0] + vx * gap_ms, last_point[1] + vy * gap_ms)
+        speed = math.hypot(vx, vy)
+        predicted = (last_point[0] + vx * min(gap_ms, 900.0), last_point[1] + vy * min(gap_ms, 900.0))
         dist_predicted = math.hypot(point[0] - predicted[0], point[1] - predicted[1])
         dist_last = math.hypot(point[0] - last_point[0], point[1] - last_point[1])
-        # Bao kép: vừa đúng hướng dự đoán (xe đang chạy) vừa đúng chỗ vừa thấy
-        # (xe phanh dừng đèn đỏ), nên cả hai kiểu rớt frame đều nối lại được.
-        distance = min(dist_predicted, dist_last)
-        diag = _bbox_diag(last_bbox)
+        distance = dist_last if speed < COAST_STATIC_SPEED else min(dist_predicted, dist_last)
+        ref_bbox = track.get("visual_bbox") or last_bbox
+        diag = max(1.0, _bbox_diag(ref_bbox or bbox))
         iou = _box_iou(last_bbox, bbox) if last_bbox is not None and bbox is not None else 0.0
+        v_point = track.get("visual_point")
+        v_bbox = track.get("visual_bbox")
+        v_ms = track.get("visual_ms")
+        dist_visual = None
+        if v_point is not None and v_ms is not None and v_ms >= track.get("last_ms", 0):
+            dist_visual = math.hypot(point[0] - v_point[0], point[1] - v_point[1])
+            distance = min(distance, dist_visual)
+            if v_bbox is not None and bbox is not None:
+                iou = max(iou, _box_iou(v_bbox, bbox))
+
+        area_ratio = _area_ratio(last_bbox, bbox)
+        appearance = entry["appearance"]
+        track_appearance = track.get("appearance")
+        appearance_distance = (
+            _appearance_distance(track_appearance, appearance)
+            if appearance is not None and track_appearance is not None else 0.0
+        )
+
+        if mode == "active_lock":
+            if area_ratio is not None and area_ratio > MAX_AREA_RATIO:
+                return None
+            max_dist = (0.45 * diag) if speed < COAST_STATIC_SPEED else max(35.0, ACTIVE_LOCK_MAX_DIST_DIAG * diag)
+            if iou >= ACTIVE_LOCK_MIN_IOU:
+                if appearance is not None and track_appearance is not None and iou < 0.45 and appearance_distance > ACTIVE_LOCK_MAX_APP_DIST:
+                    return None
+            elif distance <= max_dist:
+                max_app = 0.35 if speed < COAST_STATIC_SPEED else ACTIVE_LOCK_MAX_APP_DIST
+                if appearance is not None and track_appearance is not None and appearance_distance > max_app:
+                    return None
+            else:
+                return None
+            return (distance / max(diag, 50.0)) + 0.8 * appearance_distance - 0.6 * iou
+
         if strict:
             gate = max(30.0, 0.9 * diag)
             area_limit, appearance_limit = BRIDGE_MAX_AREA_RATIO, BRIDGE_MAX_APPEARANCE_DIST
             if iou < BRIDGE_MIN_IOU and distance > gate:
                 return None
         else:
-            gate = max(STITCH_MIN_PX, 1.8 * diag + 0.35 * math.hypot(vx, vy) * min(gap_ms, 1000.0))
             area_limit, appearance_limit = MAX_AREA_RATIO, MAX_APPEARANCE_DIST
-            if distance > gate:
-                return None
-        area_ratio = _area_ratio(last_bbox, bbox)
+            # Chống nhảy ID chéo xe: nếu xe cũ vẫn còn đứng nguyên chỗ cũ trên ảnh thì cấm stitch ra xa.
+            if frame is not None and distance > 1.0 * diag and iou < 0.20:
+                if self._is_template_still_at(track, frame, ref_bbox):
+                    return None
+            # Cấm track đang chạy cướp chỗ của xe khác đang đứng yên/giữ khóa tại vị trí đó.
+            if bbox is not None and distance > 1.0 * diag and occupied_slots:
+                for other_sid, slot_bbox in occupied_slots:
+                    if other_sid != track_id and _box_iou(bbox, slot_bbox) >= OCCUPIED_SLOT_IOU:
+                        return None
+            if speed < 0.05:
+                gate = max(STITCH_MIN_PX, 1.3 * diag)
+                if distance > gate:
+                    burst_gate = max(240.0, 2.0 * diag + 0.25 * gap_ms)
+                    can_burst = (
+                        gap_ms <= BURST_ACCEL_MAX_GAP_MS
+                        and distance <= burst_gate
+                        and (appearance is None or track_appearance is None or appearance_distance <= BURST_ACCEL_MAX_APP_DIST)
+                    )
+                    if not can_burst:
+                        return None
+            else:
+                gate = min(max(260.0, 3.0 * diag), max(60.0, 1.6 * diag + 0.55 * speed * min(gap_ms, 900.0)))
+                if distance > gate:
+                    return None
+                # Xe đang chạy nhanh nếu nhảy xa (> 1.3*diag) phải đi cùng hướng vận tốc cũ.
+                if (speed >= 0.08 and dist_last > 1.3 * diag
+                        and (dist_visual is None or dist_visual > 1.3 * diag)):
+                    disp_x = point[0] - last_point[0]
+                    disp_y = point[1] - last_point[1]
+                    disp_mag = math.hypot(disp_x, disp_y)
+                    if disp_mag > 1e-6:
+                        cos_dir = (disp_x * vx + disp_y * vy) / (disp_mag * speed)
+                        if cos_dir < 0.30:
+                            return None
+
         if area_ratio is not None and area_ratio > area_limit:
             return None
-        appearance = entry["appearance"]
-        track_appearance = track.get("appearance")
-        appearance_distance = 0.0
         if appearance is not None and track_appearance is not None:
-            appearance_distance = _appearance_distance(track_appearance, appearance)
             if appearance_distance > appearance_limit and iou < IOU_BYPASS_APPEARANCE:
                 return None
-        normalized_distance = distance / max(gate, 1e-6)
+        size_norm_dist = distance / max(diag, 50.0)
         return (
-            normalized_distance
-            + 0.6 * appearance_distance
-            + 0.2 * ((area_ratio or 1.0) - 1.0)
-            - 0.3 * iou
+            size_norm_dist
+            + 1.2 * appearance_distance
+            + 0.25 * ((area_ratio or 1.0) - 1.0)
+            + 0.0003 * gap_ms
+            - 0.5 * iou
         )
 
-    def _solve(self, pending, candidates, strict: bool) -> dict[int, int]:
+    def _solve(self, pending, candidates, strict: bool, mode: str = "stitch",
+               frame=None, occupied_slots=None) -> dict[int, int]:
         """Ghép tối ưu toàn cục (Hungarian); trả về {index detection: index track}."""
         if not pending or not candidates:
             return {}
         costs = np.full((len(pending), len(candidates)), _INFEASIBLE, dtype=np.float64)
         for row, entry in enumerate(pending):
-            for column, (_, track, gap_ms) in enumerate(candidates):
-                score = self._pair_cost(entry, track, gap_ms, strict)
+            for column, (sid, track, gap_ms) in enumerate(candidates):
+                score = self._pair_cost(
+                    entry, track, gap_ms, strict, mode=mode,
+                    track_id=sid, frame=frame, occupied_slots=occupied_slots,
+                )
                 if score is not None:
                     costs[row, column] = score
         rows, columns = linear_sum_assignment(costs)
@@ -276,7 +473,7 @@ class TrackFilter:
         }
 
     def _lost_candidates(self, now_ms, claimed: set[int], max_gap_ms: float,
-                         confirmed_only: bool) -> list[tuple[int, dict, float]]:
+                         confirmed_only: bool, active_lock_only: bool = False) -> list[tuple[int, dict, float]]:
         candidates = []
         for stable_id, track in self._tracks.items():
             if stable_id in claimed or track["last_seen"] == self._frame:
@@ -284,17 +481,46 @@ class TrackFilter:
             if confirmed_only and track["age"] < self.min_frames:
                 continue
             if now_ms is None:
-                if self._frame - track["last_seen"] > 10:
+                if self._frame - max(track["last_seen"], track.get("last_alive_frame", track["last_seen"])) > 10:
                     continue
                 gap_ms = 0.0
             else:
-                if "last_ms" not in track:
+                eff_last_ms = self._effective_last_ms(track)
+                if eff_last_ms is None:
                     continue
-                gap_ms = float(now_ms - track["last_ms"])
-                if not 0 <= gap_ms <= max_gap_ms:
+                gap_ms = float(now_ms - eff_last_ms)
+                if active_lock_only:
+                    if not (0 <= gap_ms <= ACTIVE_LOCK_GAP_MS or (track.get("static_locked") and 0 <= gap_ms <= max_gap_ms)):
+                        continue
+                elif not 0 <= gap_ms <= max_gap_ms:
                     continue
             candidates.append((stable_id, track, gap_ms))
         return candidates
+
+    def _occupied_slots(self, claimed: set[int], entries=None, frame=None) -> list[tuple[int, list[int]]]:
+        """Các vị trí thực sự đang có xe chiếm chỗ trong frame hiện tại (đã match hoặc còn ngồi nguyên tại chỗ)."""
+        slots: list[tuple[int, list[int]]] = []
+        claimed_boxes = {}
+        if entries:
+            for e in entries:
+                if e.get("stable") is not None and e.get("bbox") is not None:
+                    claimed_boxes[e["stable"]] = e["bbox"]
+        for sid, track in self._tracks.items():
+            if sid in claimed_boxes:
+                slots.append((sid, claimed_boxes[sid]))
+                continue
+            if sid in claimed:
+                ref = track.get("visual_bbox") or track.get("bbox")
+                if ref is not None:
+                    slots.append((sid, ref))
+                continue
+            ref = track.get("visual_bbox") or track.get("bbox")
+            if ref is None:
+                continue
+            if track.get("static_locked"):
+                if frame is None or self._is_template_still_at(track, frame, ref):
+                    slots.append((sid, ref))
+        return slots
 
     def _next_id(self, claimed: set[int]) -> int:
         while self._next_direct_id in self._tracks or self._next_direct_id in claimed:
@@ -304,19 +530,36 @@ class TrackFilter:
         claimed.add(sid)
         return sid
 
-    def _match_direct(self, entries, now_ms, claimed: set[int]):
-        """Ghép trực tiếp từ box YOLO (không qua ByteTrack): hiện nhãn ngay ở Frame 1."""
+    def _match_direct(self, entries, now_ms, claimed: set[int], frame=None):
+        """Ghép trực tiếp 2 vòng: (1) khóa chặt xe tại chỗ/đang chạy mượt, (2) nối xe mất dấu."""
         high_entries = [
             entry for entry in entries
             if not entry["skip"] and entry["confidence"] >= self.new_track_conf
         ]
         if high_entries:
-            candidates = self._lost_candidates(now_ms, claimed, self.stitch_max_gap_ms, confirmed_only=False)
-            matches = self._solve(high_entries, candidates, strict=False)
-            for row, column in matches.items():
-                sid = candidates[column][0]
+            # Vòng 1: khóa tại chỗ trước để xe chạy ngang không thể cướp ID của xe đứng yên.
+            lock_candidates = self._lost_candidates(
+                now_ms, claimed, self.stitch_max_gap_ms, confirmed_only=False, active_lock_only=True,
+            )
+            lock_matches = self._solve(high_entries, lock_candidates, strict=False, mode="active_lock")
+            for row, column in lock_matches.items():
+                sid = lock_candidates[column][0]
                 high_entries[row]["stable"] = sid
                 claimed.add(sid)
+
+            # Vòng 2: nối các box còn lại với track mất dấu thực sự.
+            unmatched = [entry for entry in high_entries if entry["stable"] is None]
+            if unmatched:
+                candidates = self._lost_candidates(now_ms, claimed, self.stitch_max_gap_ms, confirmed_only=False)
+                occupied_slots = self._occupied_slots(claimed, entries=entries, frame=frame)
+                matches = self._solve(
+                    unmatched, candidates, strict=False, mode="stitch",
+                    frame=frame, occupied_slots=occupied_slots,
+                )
+                for row, column in matches.items():
+                    sid = candidates[column][0]
+                    unmatched[row]["stable"] = sid
+                    claimed.add(sid)
             for entry in high_entries:
                 if entry["stable"] is None:
                     entry["stable"] = self._next_id(claimed)
@@ -327,7 +570,7 @@ class TrackFilter:
         ]
         if low_entries:
             candidates = self._lost_candidates(now_ms, claimed, BRIDGE_MAX_GAP_MS, confirmed_only=True)
-            matches = self._solve(low_entries, candidates, strict=True)
+            matches = self._solve(low_entries, candidates, strict=True, frame=frame)
             for row, column in matches.items():
                 sid = candidates[column][0]
                 low_entries[row]["stable"] = sid
@@ -380,7 +623,7 @@ class TrackFilter:
             entry["stable"] = stable_id
             claimed.add(stable_id)
 
-    def _match_new_ids(self, entries, now_ms, claimed: set[int]):
+    def _match_new_ids(self, entries, now_ms, claimed: set[int], frame=None):
         """Pass 2: ghép ``raw_id`` mới vào track vừa mất, còn lại cấp ID mới."""
         pending = [
             entry for entry in entries
@@ -389,14 +632,14 @@ class TrackFilter:
         if not pending:
             return
         candidates = self._lost_candidates(now_ms, claimed, self.stitch_max_gap_ms, confirmed_only=False)
-        matches = self._solve(pending, candidates, strict=False)
+        matches = self._solve(pending, candidates, strict=False, frame=frame, occupied_slots=self._occupied_slots(claimed, entries=entries, frame=frame))
         for row, column in matches.items():
             self._attach(pending[row], candidates[column][0], claimed)
         for entry in pending:
             if entry["stable"] is None:
                 self._new_stable_id(entry, claimed)
 
-    def _match_missing_ids(self, entries, now_ms, claimed: set[int]):
+    def _match_missing_ids(self, entries, now_ms, claimed: set[int], frame=None):
         """Pass 3: nối tạm box rớt ``conf`` vào track ĐÃ XÁC NHẬN vừa mất."""
         pending = [
             entry for entry in entries
@@ -405,7 +648,7 @@ class TrackFilter:
         if not pending or now_ms is None:
             return
         candidates = self._lost_candidates(now_ms, claimed, BRIDGE_MAX_GAP_MS, confirmed_only=True)
-        matches = self._solve(pending, candidates, strict=True)
+        matches = self._solve(pending, candidates, strict=True, frame=frame)
         for row, column in matches.items():
             entry = pending[row]
             entry["stable"] = candidates[column][0]
@@ -413,7 +656,7 @@ class TrackFilter:
             claimed.add(entry["stable"])
 
     # ------------------------------------------------------------------ trạng thái
-    def _observe(self, stable_id, vehicle_type, point, bbox, now_ms, appearance=None) -> dict:
+    def _observe(self, stable_id, vehicle_type, point, bbox, now_ms, appearance=None, template=None) -> dict:
         track = self._tracks.get(stable_id)
         if track is None:
             track = self._tracks[stable_id] = {
@@ -422,6 +665,7 @@ class TrackFilter:
                 "trajectory": deque(maxlen=TRAJECTORY_POINTS),
                 "velocity": (0.0, 0.0),
                 "appearance": None,
+                "template": None,
             }
         if now_ms is not None:
             if "vel_ms" not in track:
@@ -444,22 +688,35 @@ class TrackFilter:
                     track["vel_ms"] = now_ms
                     track["vel_point"] = point
             track["last_ms"] = now_ms
+            track["static_confirmed_ms"] = now_ms
         track["last_point"] = point
         if bbox is not None:
             track["bbox"] = list(bbox)
         if appearance is not None:
             previous = track.get("appearance")
-            if previous is None:
+            if previous is None or not isinstance(previous, dict):
                 track["appearance"] = appearance
             else:
-                blended = APPEARANCE_EMA_ALPHA * appearance + (1 - APPEARANCE_EMA_ALPHA) * previous
-                norm = np.linalg.norm(blended)
-                track["appearance"] = blended / norm if norm > 0 else previous
+                blended_hist = APPEARANCE_EMA_ALPHA * appearance["hist"] + (1 - APPEARANCE_EMA_ALPHA) * previous["hist"]
+                norm = np.linalg.norm(blended_hist)
+                blended_lab = APPEARANCE_EMA_ALPHA * appearance["lab_mean"] + (1 - APPEARANCE_EMA_ALPHA) * previous["lab_mean"]
+                track["appearance"] = {
+                    "hist": blended_hist / norm if norm > 0 else previous["hist"],
+                    "lab_mean": blended_lab.astype(np.float32),
+                }
+        if template is not None:
+            track["template"] = template
         track["age"] += 1
         track["last_seen"] = self._frame
+        track["last_alive_frame"] = self._frame
         track["missed_frames"] = 0
+        track["static_locked"] = False
+        track["static_miss_count"] = 0
         track.pop("coast_bbox", None)
         track.pop("coast_ms", None)
+        track.pop("visual_bbox", None)
+        track.pop("visual_point", None)
+        track.pop("visual_ms", None)
         track["classes"][vehicle_type] += 1
 
         top_class, top_votes = track["classes"].most_common(1)[0]
@@ -504,13 +761,167 @@ class TrackFilter:
             "velocity_px_per_ms": [round(float(track["velocity"][0]), 4), round(float(track["velocity"][1]), 4)],
         }
 
-    def coasted_tracks(self, now_ms: int, frame_size=None, roi_polygons=None) -> list[dict]:
-        """Giữ khung & nhãn cố định cho track đã xác nhận tạm rớt 1 vài frame.
+    def _visual_static_verify(self, track, frame, now_ms: int, frame_size, roi_polygons, blocked_boxes):
+        """Xác minh tại chỗ cho xe đứng yên: còn trên bàn -> giữ nguyên ID vô thời hạn."""
+        last_bbox = track.get("bbox")
+        if frame is None or last_bbox is None:
+            return None
+        base = track.get("visual_bbox") or last_bbox
+        pad = max(14, int(0.25 * _bbox_diag(base)))
+        hit = self._match_template_patch(track, frame, base, pad)
+        if hit is None:
+            return None
+        max_val, cand_box = hit
+        if max_val < VISUAL_STATIC_MIN_SCORE:
+            return None
+        if frame_size is not None:
+            fw, fh = int(frame_size[0]), int(frame_size[1])
+            bw, bh = cand_box[2] - cand_box[0], cand_box[3] - cand_box[1]
+            cx1 = max(0, min(fw - max(1, bw), cand_box[0]))
+            cy1 = max(0, min(fh - max(1, bh), cand_box[1]))
+            cand_box = [cx1, cy1, min(fw, cx1 + bw), min(fh, cy1 + bh)]
+        if _box_iou(cand_box, last_bbox) < VISUAL_STATIC_MIN_IOU:
+            return None
+        if any(_box_iou(cand_box, b) >= VISUAL_TRACK_MAX_IOU_ACTIVE for b in blocked_boxes):
+            return None
+        if roi_polygons and not _box_in_polygons(cand_box, roi_polygons):
+            return None
+        track_app = track.get("appearance")
+        if track_app is not None:
+            cand_app = self._extract_appearance(frame, cand_box)
+            if cand_app is not None and _appearance_distance(track_app, cand_app) > VISUAL_STATIC_MAX_APPEARANCE_DIST:
+                return None
+        ground_point = [(cand_box[0] + cand_box[2]) // 2, cand_box[3]]
+        track["static_locked"] = True
+        track["static_confirmed_ms"] = now_ms
+        track["static_miss_count"] = 0
+        track["last_alive_frame"] = self._frame
+        track["visual_bbox"] = cand_box
+        track["visual_point"] = ground_point
+        track["visual_ms"] = now_ms
+        track["velocity"] = (0.0, 0.0)
+        return cand_box, ground_point
 
-        Các bản ghi này gắn ``observation_kind="prediction"`` nên UI hiển thị liền mạch
-        còn 3 luật giao thông (chỉ xét ``"detection"``) không bao giờ tạo vi phạm giả.
-        """
+    def _visual_track_step(self, track, frame, now_ms: int, frame_size, roi_polygons, blocked_boxes):
+        """Bám nhanh theo mẫu ảnh xám khi YOLO rớt detection do motion blur."""
+        tpl_pack = track.get("template")
+        last_bbox = track.get("bbox")
+        if frame is None or tpl_pack is None or last_bbox is None:
+            return None
+        base = track.get("visual_bbox") or track.get("coast_bbox") or last_bbox
+        prev_ms = track.get("visual_ms") or track.get("coast_ms") or track.get("last_ms", now_ms)
+        dt_step = max(0.0, min(float(now_ms - prev_ms), 350.0))
+        vx, vy = track["velocity"]
+        speed = math.hypot(vx, vy)
+        bw, bh = max(1, int(base[2] - base[0])), max(1, int(base[3] - base[1]))
+        diag = _bbox_diag(base)
+        pred_box = [
+            base[0] + round(vx * dt_step),
+            base[1] + round(vy * dt_step),
+            base[0] + round(vx * dt_step) + bw,
+            base[1] + round(vy * dt_step) + bh,
+        ]
+        pad = min(200, max(115, int(1.3 * diag + 0.8 * speed * min(dt_step, 300.0))))
+        hit = self._match_template_patch(track, frame, pred_box, pad)
+        if hit is None:
+            return None
+        max_val, cand_box = hit
+        if max_val < VISUAL_TRACK_MIN_SCORE:
+            return None
+        if frame_size is not None:
+            fw, fh = int(frame_size[0]), int(frame_size[1])
+            cand_x1 = max(0, min(fw - bw, cand_box[0]))
+            cand_y1 = max(0, min(fh - bh, cand_box[1]))
+            cand_box = [int(cand_x1), int(cand_y1), int(min(fw, cand_x1 + bw)), int(min(fh, cand_y1 + bh))]
+        if any(_box_iou(cand_box, b) >= VISUAL_TRACK_MAX_IOU_ACTIVE for b in blocked_boxes):
+            return None
+        if roi_polygons and not _box_in_polygons(cand_box, roi_polygons):
+            return None
+        track_app = track.get("appearance")
+        if track_app is not None:
+            cand_app = self._extract_appearance(frame, cand_box)
+            if cand_app is not None and _appearance_distance(track_app, cand_app) > VISUAL_TRACK_MAX_APPEARANCE_DIST:
+                return None
+        ground_point = [(cand_box[0] + cand_box[2]) // 2, cand_box[3]]
+        base_gp = [(base[0] + base[2]) // 2, base[3]]
+        step_dx, step_dy = ground_point[0] - base_gp[0], ground_point[1] - base_gp[1]
+        step_dist = math.hypot(step_dx, step_dy)
+        if speed >= 0.12 and step_dist > 1.2 * diag:
+            cos_dir = (step_dx * vx + step_dy * vy) / (step_dist * speed)
+            if cos_dir < 0.20:
+                return None
+        prev_gp = track.get("visual_point") or track.get("last_point")
+        if prev_gp is not None and dt_step >= MIN_VELOCITY_DT_MS:
+            raw_vx = (ground_point[0] - prev_gp[0]) / dt_step
+            raw_vy = (ground_point[1] - prev_gp[1]) / dt_step
+            mag = (raw_vx ** 2 + raw_vy ** 2) ** 0.5
+            if mag > MAX_VELOCITY_PX_PER_MS:
+                raw_vx *= MAX_VELOCITY_PX_PER_MS / mag
+                raw_vy *= MAX_VELOCITY_PX_PER_MS / mag
+            track["velocity"] = (
+                vx + VELOCITY_EMA_ALPHA * (raw_vx - vx),
+                vy + VELOCITY_EMA_ALPHA * (raw_vy - vy),
+            )
+            track["vel_ms"] = now_ms
+            track["vel_point"] = ground_point
+        track["visual_bbox"] = cand_box
+        track["visual_point"] = ground_point
+        track["visual_ms"] = now_ms
+        return cand_box, ground_point, track["velocity"]
+
+    @staticmethod
+    def _kinematic_coast_box(track, last_bbox, last_ms: int, now_ms: int, missed: int,
+                             frame_size, roi_polygons) -> tuple[list[int], list[int]] | None:
+        prev_coast_ms = track.get("coast_ms", last_ms)
+        dt_step = max(0.0, min(float(now_ms - prev_coast_ms), 250.0))
+        decay = COAST_VELOCITY_DECAY ** missed
+        dx = round(track["velocity"][0] * decay * dt_step)
+        dy = round(track["velocity"][1] * decay * dt_step)
+        base = track.get("coast_bbox") or track.get("visual_bbox") or last_bbox
+        bx1, by1, bx2, by2 = base[0] + dx, base[1] + dy, base[2] + dx, base[3] + dy
+        if frame_size is not None:
+            fw, fh = int(frame_size[0]), int(frame_size[1])
+            bw, bh = bx2 - bx1, by2 - by1
+            bx1 = max(0, min(fw - max(1, bw), bx1))
+            by1 = max(0, min(fh - max(1, bh), by1))
+            bx2 = min(fw, bx1 + bw)
+            by2 = min(fh, by1 + bh)
+            if bx2 <= bx1 or by2 <= by1:
+                return None
+        proj_box = [int(bx1), int(by1), int(bx2), int(by2)]
+        if roi_polygons and not _box_in_polygons(proj_box, roi_polygons):
+            return None
+        track["coast_bbox"] = proj_box
+        track["coast_ms"] = now_ms
+        return proj_box, [(proj_box[0] + proj_box[2]) // 2, proj_box[3]]
+
+    @staticmethod
+    def _coasted_entry(stable_id: int, vehicle_label: str, bbox: list[int], ground_point: list[int],
+                       track: dict, vel_xy: list[float], visual_tracked: bool,
+                       static_locked: bool = False) -> dict:
+        return {
+            "track_id": stable_id,
+            "track_source": "yolo",
+            "vehicle_type": vehicle_label,
+            "class_confidence": 0.0,
+            "bbox_xyxy": bbox,
+            "ground_point_xy": ground_point,
+            "trajectory_xy": list(track["trajectory"]),
+            "velocity_px_per_ms": vel_xy,
+            "visual_tracked": visual_tracked,
+            "static_locked": static_locked,
+            "confirmed": True,
+            "observation_kind": "prediction",
+        }
+
+    def coasted_tracks(self, now_ms: int, frame_size=None, roi_polygons=None,
+                       frame=None, active_boxes=None) -> list[dict]:
+        """Giữ khung & nhãn cố định cho track đã xác nhận: ưu tiên khóa vĩnh viễn xe đứng yên trước."""
         coasted = []
+        blocked = list(active_boxes or [])
+        handled: set[int] = set()
+
+        # Tầng A: Xe đứng yên — xác minh tại chỗ để giữ ID vô thời hạn khi xe vẫn còn trên sa bàn.
         for stable_id, track in self._tracks.items():
             if track["last_seen"] == self._frame or track["age"] < self.min_frames:
                 continue
@@ -518,49 +929,76 @@ class TrackFilter:
             last_ms = track.get("last_ms")
             if last_bbox is None or last_ms is None:
                 continue
-            gap_ms = now_ms - last_ms
             speed = math.hypot(track["velocity"][0], track["velocity"][1])
-            max_coast_ms = self.coast_static_ms if speed < COAST_STATIC_SPEED else self.coast_moving_ms
-            if not 0 < gap_ms <= max_coast_ms:
+            if not (speed < COAST_STATIC_SPEED or track.get("static_locked", False)):
                 continue
-
+            handled.add(stable_id)
+            vehicle_label = track.get("locked_class") or track["classes"].most_common(1)[0][0]
+            if frame is not None:
+                static_hit = self._visual_static_verify(track, frame, now_ms, frame_size, roi_polygons, blocked)
+                if static_hit is not None:
+                    cand_box, ground_point = static_hit
+                    blocked.append(cand_box)
+                    coasted.append(self._coasted_entry(
+                        stable_id, vehicle_label, cand_box, ground_point,
+                        track, [0.0, 0.0], visual_tracked=True, static_locked=True,
+                    ))
+                    continue
+                track["static_miss_count"] = track.get("static_miss_count", 0) + 1
+                track["static_locked"] = False
+                eff_last_ms = self._effective_last_ms(track) or last_ms
+                eff_gap_ms = now_ms - eff_last_ms
+                if not 0 < eff_gap_ms <= self.coast_static_ms:
+                    continue
+            else:
+                if not 0 < (now_ms - last_ms) <= self.coast_static_ms:
+                    continue
             missed = track.get("missed_frames", 0) + 1
             track["missed_frames"] = missed
-            prev_coast_ms = track.get("coast_ms", last_ms)
-            dt_step = max(0.0, min(float(now_ms - prev_coast_ms), 250.0))
-            decay = COAST_VELOCITY_DECAY ** missed
-            dx = round(track["velocity"][0] * decay * dt_step)
-            dy = round(track["velocity"][1] * decay * dt_step)
-            base = track.get("coast_bbox") or last_bbox
-            bx1, by1, bx2, by2 = base[0] + dx, base[1] + dy, base[2] + dx, base[3] + dy
-            if frame_size is not None:
-                fw, fh = int(frame_size[0]), int(frame_size[1])
-                bw, bh = bx2 - bx1, by2 - by1
-                bx1 = max(0, min(fw - max(1, bw), bx1))
-                by1 = max(0, min(fh - max(1, bh), by1))
-                bx2 = min(fw, bx1 + bw)
-                by2 = min(fh, by1 + bh)
-                if bx2 <= bx1 or by2 <= by1:
-                    continue
-            proj_box = [int(bx1), int(by1), int(bx2), int(by2)]
-            ground_point = [(proj_box[0] + proj_box[2]) // 2, proj_box[3]]
-            if roi_polygons and not any(point_in_polygon(ground_point, poly) for poly in roi_polygons):
+            kin = self._kinematic_coast_box(track, last_bbox, last_ms, now_ms, missed, frame_size, roi_polygons)
+            if kin is None:
                 continue
-            track["coast_bbox"] = proj_box
-            track["coast_ms"] = now_ms
+            proj_box, ground_point = kin
+            blocked.append(proj_box)
+            coasted.append(self._coasted_entry(
+                stable_id, vehicle_label, proj_box, ground_point,
+                track, [0.0, 0.0], visual_tracked=False, static_locked=False,
+            ))
+
+        # Tầng B: Xe đang chạy — bám theo mẫu ảnh xám (tránh toàn bộ box active + static ở Tầng A).
+        for stable_id, track in self._tracks.items():
+            if stable_id in handled or track["last_seen"] == self._frame or track["age"] < self.min_frames:
+                continue
+            last_bbox = track.get("bbox")
+            last_ms = track.get("last_ms")
+            if last_bbox is None or last_ms is None:
+                continue
+            gap_ms = now_ms - last_ms
+            if not 0 < gap_ms <= self.coast_moving_ms:
+                continue
+            missed = track.get("missed_frames", 0) + 1
+            track["missed_frames"] = missed
             vehicle_label = track.get("locked_class") or track["classes"].most_common(1)[0][0]
-            coasted.append({
-                "track_id": stable_id,
-                "track_source": "yolo",
-                "vehicle_type": vehicle_label,
-                "class_confidence": 0.0,
-                "bbox_xyxy": proj_box,
-                "ground_point_xy": ground_point,
-                "trajectory_xy": list(track["trajectory"]),
-                "velocity_px_per_ms": [0.0, 0.0],
-                "confirmed": True,
-                "observation_kind": "prediction",
-            })
+            visual_hit = self._visual_track_step(
+                track, frame, now_ms, frame_size, roi_polygons, blocked,
+            ) if frame is not None else None
+            if visual_hit is not None:
+                cand_box, ground_point, vel = visual_hit
+                blocked.append(cand_box)
+                coasted.append(self._coasted_entry(
+                    stable_id, vehicle_label, cand_box, ground_point,
+                    track, [round(float(vel[0]), 4), round(float(vel[1]), 4)],
+                    visual_tracked=True, static_locked=False,
+                ))
+                continue
+            kin = self._kinematic_coast_box(track, last_bbox, last_ms, now_ms, missed, frame_size, roi_polygons)
+            if kin is None:
+                continue
+            proj_box, ground_point = kin
+            coasted.append(self._coasted_entry(
+                stable_id, vehicle_label, proj_box, ground_point,
+                track, [0.0, 0.0], visual_tracked=False, static_locked=False,
+            ))
         return coasted
 
     def update_frame(self, detections, now_ms: int | None = None, frame=None,
@@ -590,6 +1028,7 @@ class TrackFilter:
                 "bbox": bbox,
                 "point": point,
                 "appearance": self._extract_appearance(frame, bbox),
+                "template": self._extract_template(frame, bbox),
                 "stable": None,
                 "bridged": False,
                 # Không có toạ độ thì không thể ghép: giữ nguyên trạng thái untracked.
@@ -597,12 +1036,12 @@ class TrackFilter:
             })
         claimed: set[int] = set()
         if direct_tracking:
-            self._match_direct(entries, now_ms, claimed)
+            self._match_direct(entries, now_ms, claimed, frame=frame)
         else:
             self._match_known_ids(entries, now_ms, claimed)
             if allow_stitch:
-                self._match_new_ids(entries, now_ms, claimed)
-                self._match_missing_ids(entries, now_ms, claimed)
+                self._match_new_ids(entries, now_ms, claimed, frame=frame)
+                self._match_missing_ids(entries, now_ms, claimed, frame=frame)
             else:
                 for entry in entries:
                     if entry["stable"] is None and entry["raw_id"] is not None and not entry["skip"]:
@@ -619,7 +1058,7 @@ class TrackFilter:
                 continue
             state = self._observe(
                 entry["stable"], entry["vehicle_type"], entry["point"],
-                entry["bbox"], now_ms, entry["appearance"],
+                entry["bbox"], now_ms, entry["appearance"], entry["template"],
             )
             state["bridged"] = entry["bridged"]
             results.append(state)
