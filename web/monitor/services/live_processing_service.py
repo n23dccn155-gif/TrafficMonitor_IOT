@@ -24,8 +24,8 @@ from .arduino_signal_service import ArduinoSignalService
 from .evidence_service import render_violation_evidence_from_frame
 from .live_signal_timer import LiveSignalTimer, parse_signal_config
 from .input_optimizer import (
-    LIVE_SMOOTH_ALPHA, MAX_CPU_IMGSZ, TrackFilter, adaptive_imgsz, box_to_frame,
-    point_in_roi, roi_rect, scene_polygons, yolo_input_size,
+    LIVE_SMOOTH_ALPHA, MAX_CPU_IMGSZ, TrackFilter, adaptive_imgsz, box_in_roi,
+    box_to_frame, roi_rect, scene_polygons, yolo_input_size,
 )
 
 TRACKER_CONFIG = str(Path(__file__).with_name("bytetrack_live.yaml"))
@@ -359,13 +359,19 @@ class LiveProcessingManager:
                 without_track_id = 0
                 rejected_box_count = 0
                 unconfirmed_count = 0
+                inference_ms = 0
+                model_backend = ""
                 if self._model_ready.is_set():
                     with self._prepare_lock:
                         model_pair = self._model if isinstance(self._model, tuple) else None
+                        model_backend = self._model_backend
                 else:
                     model_pair = None
                 if model_pair is not None:
                     model, device = model_pair
+                    use_direct = callable(getattr(model, "predict", None)) and (
+                        model_backend in ("onnx", "pytorch") or not callable(getattr(model, "track", None))
+                    )
                     rx1, ry1, rx2, ry2 = roi
                     roi_size = (rx2 - rx1, ry2 - ry1)
                     if last_roi_size is not None and roi_size != last_roi_size:
@@ -381,20 +387,31 @@ class LiveProcessingManager:
                     )
                     yolo_frame = cv2.resize(source_frame[ry1:ry2, rx1:rx2], yolo_size, interpolation=cv2.INTER_AREA)
                     try:
+                        infer_started = time.perf_counter()
                         with self._model_lock:
                             if stop_event.is_set():
                                 break
-                            if not model_reset:
-                                for tracker in getattr(getattr(model, "predictor", None), "trackers", []):
-                                    tracker.reset()
-                                model_reset = True
-                            result = model.track(
-                                yolo_frame, persist=True, tracker=TRACKER_CONFIG, classes=[2, 3, 5, 7],
-                                conf=DETECT_CONF, imgsz=imgsz, agnostic_nms=True, device=device, verbose=False,
-                            )[0]
+                            if use_direct:
+                                result = model.predict(
+                                    yolo_frame, classes=[2, 3, 5, 7], conf=DETECT_CONF,
+                                    imgsz=imgsz, agnostic_nms=True, device=device, verbose=False,
+                                )[0]
+                            else:
+                                if not model_reset:
+                                    for tracker in getattr(getattr(model, "predictor", None), "trackers", []):
+                                        tracker.reset()
+                                    model_reset = True
+                                result = model.track(
+                                    yolo_frame, persist=True, tracker=TRACKER_CONFIG, classes=[2, 3, 5, 7],
+                                    conf=DETECT_CONF, imgsz=imgsz, agnostic_nms=True, device=device, verbose=False,
+                                )[0]
+                        inference_ms = round((time.perf_counter() - infer_started) * 1000)
                         boxes = result.boxes
                         raw_box_count = len(boxes) if boxes is not None else 0
-                        without_track_id = raw_box_count if boxes is not None and boxes.id is None else 0
+                        without_track_id = (
+                            0 if use_direct
+                            else (raw_box_count if boxes is not None and boxes.id is None else 0)
+                        )
                         frame_detections = []
                         if boxes is not None:
                             for box in boxes:
@@ -405,20 +422,22 @@ class LiveProcessingManager:
                                 mapped_box = box_to_frame(yolo_box, yolo_size, roi)
                                 x1, y1, x2, y2 = mapped_box
                                 point = [(x1 + x2) // 2, y2]
-                                if not point_in_roi(point, roi_polygons):
-                                    # Chân xe ngoài mọi vùng hướng/nút giao (vỉa hè, nhà...).
+                                if not box_in_roi(mapped_box, roi_polygons):
+                                    # Cả đáy và tâm thân xe đều nằm ngoài mọi vùng hướng/nút giao.
                                     rejected_box_count += 1
                                     continue
+                                raw_id = None if (use_direct or box.id is None) else int(box.id.item())
                                 frame_detections.append({
-                                    "raw_id": None if box.id is None else int(box.id.item()),
+                                    "raw_id": raw_id,
                                     "vehicle_type": result.names[int(box.cls.item())],
                                     "class_confidence": float(box.conf.item()),
                                     "bbox_xyxy": mapped_box,
                                     "point": point,
                                 })
-                        # Một lần cho cả frame: Pass 1 biết trước xe nào còn thấy trong frame
-                        # này, nên ID mới không cướp được ID của xe đang hiển thị.
-                        states = track_filter.update_frame(frame_detections, timestamp_ms, frame=source_frame)
+                        # Một lần cho cả frame: gán/ghép ID trực tiếp từ Frame 1 khi use_direct=True.
+                        states = track_filter.update_frame(
+                            frame_detections, timestamp_ms, frame=source_frame, direct_tracking=use_direct,
+                        )
                         for detection, state in zip(frame_detections, states):
                             displayed = {
                                 "vehicle_type": detection["vehicle_type"],
@@ -426,22 +445,24 @@ class LiveProcessingManager:
                                 "bbox_xyxy": detection["bbox_xyxy"],
                             }
                             if state["track_id"] is None:
-                                # Box rớt ID và không nối được vào track nào: chỉ vẽ khung.
+                                # Box điểm thấp rớt ID và không nối được vào track nào: chỉ vẽ khung.
                                 yolo_detections.append(displayed)
                                 continue
                             if not state["confirmed"]:
-                                # Track mới chớp tắt: chỉ hiển thị, chưa xét luật.
                                 unconfirmed_count += 1
-                                yolo_detections.append(displayed)
-                                continue
+                                if not use_direct:
+                                    yolo_detections.append(displayed)
+                                    continue
                             yolo_tracks.append({
-                                "track_id": state["track_id"],  # ổn định qua các lần ByteTrack đổi ID
+                                "track_id": state["track_id"],  # ổn định ngay từ Frame 1
                                 "track_source": "yolo",
                                 "vehicle_type": state["vehicle_type"],
                                 "class_confidence": detection["class_confidence"],
                                 "bbox_xyxy": detection["bbox_xyxy"],
                                 "ground_point_xy": state["ground_point_xy"],
                                 "trajectory_xy": state["trajectory_xy"],
+                                "velocity_px_per_ms": state.get("velocity_px_per_ms", [0.0, 0.0]),
+                                "confirmed": bool(state["confirmed"]),
                                 "observation_kind": "detection",
                             })
                     except Exception as exc:
@@ -456,6 +477,7 @@ class LiveProcessingManager:
                     "camera_id": "CAM_01", "frame_index": frame_index,
                     "segment_id": f"seg{segment_index}",
                     "video_timestamp_ms": timestamp_ms, "processing_size": [width, height],
+                    "inference_ms": inference_ms,
                     "roi_xyxy": list(roi),
                     "tracks": tracks,
                     "yolo_detections": yolo_detections,
@@ -481,7 +503,8 @@ class LiveProcessingManager:
                     # to flashing yellow while YOLO was processing this frame.
                     enforcement_paused = (self.signal_timer.paused or
                                           timeline.get_phase_at(timestamp_ms) == "ALL_YELLOW")
-                    events = [] if enforcement_paused else engine.process_frame(TrackFrame.from_dict(frame_data))
+                    rule_frame = dict(frame_data, tracks=[t for t in tracks if t.get("confirmed", True)])
+                    events = [] if enforcement_paused else engine.process_frame(TrackFrame.from_dict(rule_frame))
                 current_boxes = {track["track_id"]: track["bbox_xyxy"] for track in tracks}
                 if events:
                     known_ids = {item["event_id"] for item in self.live_violations}

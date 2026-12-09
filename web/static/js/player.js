@@ -21,7 +21,7 @@ class VideoCanvasPlayer {
     this.liveMediaSize = null;
     this.violationEvents = [];
     this._liveDisplayBoxes = new Map();
-    this._lerpDurationMs = 120;
+    this._lerpDurationMs = 50;
 
     this._bindEvents();
     this._startRenderLoop();
@@ -96,6 +96,35 @@ class VideoCanvasPlayer {
     return false;
   }
 
+  _leadBbox(trk, frame) {
+    const raw = trk?.bbox_xyxy;
+    if (!Array.isArray(raw) || raw.length < 4) return raw;
+    if (!this.liveMode || trk.observation_kind !== "detection" ||
+        !Array.isArray(trk.velocity_px_per_ms) || !(frame?.inference_ms > 0)) {
+      return [...raw];
+    }
+    const [vx, vy] = trk.velocity_px_per_ms;
+    const speed = Math.hypot(vx, vy);
+    if (speed < 0.03) return [...raw];
+
+    const leadMs = Math.min(180, frame.inference_ms * 0.65);
+    let dx = vx * leadMs;
+    let dy = vy * leadMs;
+    const [bx1, by1, bx2, by2] = raw;
+    const bw = Math.max(1, bx2 - bx1);
+    const bh = Math.max(1, by2 - by1);
+    const maxStep = 0.45 * Math.hypot(bw, bh);
+    const step = Math.hypot(dx, dy);
+    if (step > maxStep && step > 0) {
+      dx *= maxStep / step;
+      dy *= maxStep / step;
+    }
+    const [frameW, frameH] = frame?.processing_size || this.processingSize || [640, 480];
+    const nx1 = Math.max(0, Math.min(frameW - bw, bx1 + dx));
+    const ny1 = Math.max(0, Math.min(frameH - bh, by1 + dy));
+    return [nx1, ny1, nx1 + bw, ny1 + bh];
+  }
+
   setLiveFrame(frame) {
     if (this.liveMode && !frame && !this.liveFrame) return;
     if (this.liveMode && frame && this.liveFrame && frame.frame_index != null &&
@@ -110,17 +139,18 @@ class VideoCanvasPlayer {
       for (const trk of frame?.tracks || []) {
         if (trk.track_source === "motion" || trk.track_id == null || !Array.isArray(trk.bbox_xyxy)) continue;
         nextIds.add(trk.track_id);
+        const targetBox = this._leadBbox(trk, frame);
         const prev = this._liveDisplayBoxes.get(trk.track_id);
         if (!prev) {
-          this._liveDisplayBoxes.set(trk.track_id, { from: [...trk.bbox_xyxy], to: [...trk.bbox_xyxy], startMs: 0 });
+          this._liveDisplayBoxes.set(trk.track_id, { from: targetBox, to: targetBox, startMs: 0 });
         } else {
           const cur = this._lerpBox(prev, nowMs);
           const curCx = (cur[0] + cur[2]) / 2;
-          const nextCx = (trk.bbox_xyxy[0] + trk.bbox_xyxy[2]) / 2;
+          const nextCx = (targetBox[0] + targetBox[2]) / 2;
           const snap = Math.abs(nextCx - curCx) > frameW * 0.4;
           this._liveDisplayBoxes.set(trk.track_id, {
-            from: snap ? [...trk.bbox_xyxy] : cur,
-            to: [...trk.bbox_xyxy],
+            from: snap ? targetBox : cur,
+            to: targetBox,
             startMs: snap ? 0 : nowMs,
           });
         }

@@ -27,6 +27,7 @@ from src.traffic_monitor.traffic_rules.geometry import point_in_polygon
 MIN_TRACK_FRAMES = 3        # track phải xuất hiện ít nhất N frame mới được xét luật
 SMOOTH_POINTS = 3           # số điểm chân dùng để tính trung bình trượt
 LIVE_SMOOTH_ALPHA = 0.78    # EMA nhanh cho live: lọc rung nhẹ nhưng không trễ cắt vạch
+NEW_TRACK_CONF = 0.20       # ngưỡng tối thiểu để detection mới tự khởi tạo track trực tiếp
 TRAJECTORY_POINTS = 60
 FORGET_AFTER_FRAMES = 300   # quên track đã mất quá lâu để bộ nhớ không tăng mãi
 STITCH_MAX_GAP_MS = 3000    # track mất lâu hơn mức này thì không nối ID nữa
@@ -111,21 +112,25 @@ class TrackFilter:
                  stitch_max_gap_ms: int = STITCH_MAX_GAP_MS,
                  smooth_alpha: float | None = None,
                  coast_moving_ms: int = COAST_MOVING_MS,
-                 coast_static_ms: int = COAST_STATIC_MS):
+                 coast_static_ms: int = COAST_STATIC_MS,
+                 new_track_conf: float = NEW_TRACK_CONF):
         self.min_frames = min_frames
         self.smooth_points = max(1, smooth_points)
         self.stitch_max_gap_ms = stitch_max_gap_ms
         self.smooth_alpha = smooth_alpha
         self.coast_moving_ms = coast_moving_ms
         self.coast_static_ms = coast_static_ms
+        self.new_track_conf = new_track_conf
         self._frame = 0
         self._tracks: dict[int, dict] = {}   # ID ổn định -> trạng thái
         self._alias: dict[int, int] = {}     # ID của ByteTrack -> ID ổn định
         self._spare_id = 1_000_000           # ID riêng khi ID của ByteTrack đã thuộc xe khác
+        self._next_direct_id = 1
 
     def clear(self):
         self._tracks.clear()
         self._alias.clear()
+        self._next_direct_id = 1
 
     def next_frame(self):
         """Gọi mỗi frame; quên các track đã mất lâu để bộ nhớ không tăng mãi."""
@@ -278,13 +283,56 @@ class TrackFilter:
                 continue
             if confirmed_only and track["age"] < self.min_frames:
                 continue
-            if "last_ms" not in track or now_ms is None:
-                continue
-            gap_ms = float(now_ms - track["last_ms"])
-            if not 0 <= gap_ms <= max_gap_ms:
-                continue
+            if now_ms is None:
+                if self._frame - track["last_seen"] > 10:
+                    continue
+                gap_ms = 0.0
+            else:
+                if "last_ms" not in track:
+                    continue
+                gap_ms = float(now_ms - track["last_ms"])
+                if not 0 <= gap_ms <= max_gap_ms:
+                    continue
             candidates.append((stable_id, track, gap_ms))
         return candidates
+
+    def _next_id(self, claimed: set[int]) -> int:
+        while self._next_direct_id in self._tracks or self._next_direct_id in claimed:
+            self._next_direct_id += 1
+        sid = self._next_direct_id
+        self._next_direct_id += 1
+        claimed.add(sid)
+        return sid
+
+    def _match_direct(self, entries, now_ms, claimed: set[int]):
+        """Ghép trực tiếp từ box YOLO (không qua ByteTrack): hiện nhãn ngay ở Frame 1."""
+        high_entries = [
+            entry for entry in entries
+            if not entry["skip"] and entry["confidence"] >= self.new_track_conf
+        ]
+        if high_entries:
+            candidates = self._lost_candidates(now_ms, claimed, self.stitch_max_gap_ms, confirmed_only=False)
+            matches = self._solve(high_entries, candidates, strict=False)
+            for row, column in matches.items():
+                sid = candidates[column][0]
+                high_entries[row]["stable"] = sid
+                claimed.add(sid)
+            for entry in high_entries:
+                if entry["stable"] is None:
+                    entry["stable"] = self._next_id(claimed)
+
+        low_entries = [
+            entry for entry in entries
+            if not entry["skip"] and entry["stable"] is None and entry["confidence"] < self.new_track_conf
+        ]
+        if low_entries:
+            candidates = self._lost_candidates(now_ms, claimed, BRIDGE_MAX_GAP_MS, confirmed_only=True)
+            matches = self._solve(low_entries, candidates, strict=True)
+            for row, column in matches.items():
+                sid = candidates[column][0]
+                low_entries[row]["stable"] = sid
+                low_entries[row]["bridged"] = True
+                claimed.add(sid)
 
     def _attach(self, entry, stable_id: int, claimed: set[int]):
         """Gắn một ``raw_id`` vào ID ổn định (mỗi ID ổn định chỉ có một ``raw_id``)."""
@@ -453,6 +501,7 @@ class TrackFilter:
             "vehicle_type": vehicle_label,
             "ground_point_xy": smoothed,
             "trajectory_xy": list(track["trajectory"]),
+            "velocity_px_per_ms": [round(float(track["velocity"][0]), 4), round(float(track["velocity"][1]), 4)],
         }
 
     def coasted_tracks(self, now_ms: int, frame_size=None, roi_polygons=None) -> list[dict]:
@@ -508,17 +557,19 @@ class TrackFilter:
                 "bbox_xyxy": proj_box,
                 "ground_point_xy": ground_point,
                 "trajectory_xy": list(track["trajectory"]),
+                "velocity_px_per_ms": [0.0, 0.0],
+                "confirmed": True,
                 "observation_kind": "prediction",
             })
         return coasted
 
     def update_frame(self, detections, now_ms: int | None = None, frame=None,
-                     allow_stitch: bool = True) -> list[dict]:
+                     allow_stitch: bool = True, direct_tracking: bool = False) -> list[dict]:
         """Xử lý toàn bộ box của một frame; trả về trạng thái theo đúng thứ tự vào.
 
         ``detections`` là list dict có ``raw_id`` (int hoặc None), ``vehicle_type``,
         ``bbox_xyxy`` và tuỳ chọn ``point`` (mặc định là trung điểm cạnh đáy box).
-        Trạng thái của box không ghép được có ``track_id`` là ``None``.
+        Khi ``direct_tracking=True``, tự ghép & cấp ID trực tiếp không phụ thuộc ByteTrack.
         """
         entries = []
         for detection in detections:
@@ -534,6 +585,7 @@ class TrackFilter:
                 point = [int(round(float(point[0]))), int(round(float(point[1])))]
             entries.append({
                 "raw_id": detection.get("raw_id"),
+                "confidence": float(detection.get("class_confidence", detection.get("confidence", 1.0))),
                 "vehicle_type": detection.get("vehicle_type") or "vehicle",
                 "bbox": bbox,
                 "point": point,
@@ -544,14 +596,17 @@ class TrackFilter:
                 "skip": bbox is None and point is None,
             })
         claimed: set[int] = set()
-        self._match_known_ids(entries, now_ms, claimed)
-        if allow_stitch:
-            self._match_new_ids(entries, now_ms, claimed)
-            self._match_missing_ids(entries, now_ms, claimed)
+        if direct_tracking:
+            self._match_direct(entries, now_ms, claimed)
         else:
-            for entry in entries:
-                if entry["stable"] is None and entry["raw_id"] is not None and not entry["skip"]:
-                    self._new_stable_id(entry, claimed)
+            self._match_known_ids(entries, now_ms, claimed)
+            if allow_stitch:
+                self._match_new_ids(entries, now_ms, claimed)
+                self._match_missing_ids(entries, now_ms, claimed)
+            else:
+                for entry in entries:
+                    if entry["stable"] is None and entry["raw_id"] is not None and not entry["skip"]:
+                        self._new_stable_id(entry, claimed)
         results = []
         for entry in entries:
             if entry["stable"] is None or entry["point"] is None:
@@ -559,6 +614,7 @@ class TrackFilter:
                     "track_id": None, "confirmed": False, "bridged": False,
                     "vehicle_type": entry["vehicle_type"],
                     "ground_point_xy": entry["point"], "trajectory_xy": [],
+                    "velocity_px_per_ms": [0.0, 0.0],
                 })
                 continue
             state = self._observe(

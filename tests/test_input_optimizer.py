@@ -1,8 +1,8 @@
 import numpy as np
 
 from monitor.services.input_optimizer import (
-    FORGET_AFTER_FRAMES, STITCH_MAX_GAP_MS, TrackFilter, adaptive_imgsz, box_to_frame,
-    point_in_roi, roi_rect, scene_polygons, yolo_input_size,
+    FORGET_AFTER_FRAMES, STITCH_MAX_GAP_MS, TrackFilter, adaptive_imgsz, box_in_roi,
+    box_to_frame, point_in_roi, roi_rect, scene_polygons, yolo_input_size,
 )
 from src.traffic_monitor.traffic_rules.schemas import SceneConfig
 
@@ -348,3 +348,46 @@ def test_track_filter_fast_ema_sticky_class_and_coasting():
     # Quá thời gian giữ tối đa (800ms cho xe đang chạy) -> tự tắt để không thành bóng ma.
     tracks.next_frame()
     assert tracks.coasted_tracks(250 + 1000, frame_size=[640, 480]) == []
+
+
+def test_box_in_roi_accepts_center_or_bottom_and_rejects_outside():
+    square = [[100, 100], [300, 100], [300, 300], [100, 300]]
+    # Đáy xe y=305 vừa lệch mép dưới 5px, nhưng tâm thân y=275 đã nằm trong đường -> vẫn nhận.
+    assert box_in_roi([180, 245, 220, 305], [square]) is True
+    # Nằm hoàn toàn ngoài vỉa hè -> từ chối.
+    assert box_in_roi([10, 10, 50, 50], [square]) is False
+
+
+def test_direct_tracking_assigns_id_on_frame_1_and_tracks_zero_iou_fast_car():
+    """Chế độ direct_tracking: cấp ID ngay Frame 1 và giữ ID qua bước nhảy IoU = 0."""
+    tracks = TrackFilter(min_frames=2, smooth_points=1, smooth_alpha=0.8)
+    tracks.next_frame()
+    s1 = tracks.update_frame(
+        [{"raw_id": None, "class_confidence": 0.25, "vehicle_type": "car",
+          "bbox_xyxy": [100, 100, 140, 140], "point": [120, 140]}],
+        now_ms=0, direct_tracking=True,
+    )
+    assert s1[0]["track_id"] == 1
+    assert s1[0]["confirmed"] is False
+
+    # Frame 2: xe chạy nhanh 65px xuống (IoU với frame 1 = 0.0!) -> vẫn giữ ID = 1 và confirmed = True.
+    tracks.next_frame()
+    s2 = tracks.update_frame(
+        [{"raw_id": None, "class_confidence": 0.25, "vehicle_type": "car",
+          "bbox_xyxy": [100, 165, 140, 205], "point": [120, 205]}],
+        now_ms=200, direct_tracking=True,
+    )
+    assert s2[0]["track_id"] == 1
+    assert s2[0]["confirmed"] is True
+    assert s2[0]["velocity_px_per_ms"][1] > 0.1
+
+    # Detection conf=0.14 (< 0.20) gần track 1 nối tiếp được; ở xa không tự tạo ID mới.
+    tracks.next_frame()
+    s3 = tracks.update_frame([
+        {"raw_id": None, "class_confidence": 0.14, "vehicle_type": "car",
+         "bbox_xyxy": [100, 225, 140, 265], "point": [120, 265]},
+        {"raw_id": None, "class_confidence": 0.14, "vehicle_type": "car",
+         "bbox_xyxy": [450, 400, 490, 440], "point": [470, 440]},
+    ], now_ms=400, direct_tracking=True)
+    assert s3[0]["track_id"] == 1 and s3[0]["bridged"] is True
+    assert s3[1]["track_id"] is None

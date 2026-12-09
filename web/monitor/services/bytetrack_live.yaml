@@ -4,9 +4,9 @@
 # fuse_score: False + match_thresh: 0.9 để xe đồ chơi / xe máy nhỏ (conf 0.25-0.4)
 # không bị loại khỏi vòng ghép đầu; track_buffer 90 giữ ID qua các lần rớt frame.
 tracker_type: bytetrack
-track_high_thresh: 0.25
+track_high_thresh: 0.2
 track_low_thresh: 0.1
-new_track_thresh: 0.3
+new_track_thresh: 0.2
 track_buffer: 90
 match_thresh: 0.9
 fuse_score: False

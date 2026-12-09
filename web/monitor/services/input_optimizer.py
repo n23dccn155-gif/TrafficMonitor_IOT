@@ -14,9 +14,9 @@ from __future__ import annotations
 
 from src.traffic_monitor.track_stabilizer import (
     COAST_MOVING_MS, COAST_STATIC_MS, FORGET_AFTER_FRAMES, LIVE_SMOOTH_ALPHA,
-    MAX_VELOCITY_PX_PER_MS, MIN_TRACK_FRAMES, MIN_VELOCITY_DT_MS, SMOOTH_POINTS,
-    STITCH_MAX_GAP_MS, STITCH_MIN_PX, TRAJECTORY_POINTS, VELOCITY_EMA_ALPHA,
-    TrackFilter,
+    MAX_VELOCITY_PX_PER_MS, MIN_TRACK_FRAMES, MIN_VELOCITY_DT_MS, NEW_TRACK_CONF,
+    SMOOTH_POINTS, STITCH_MAX_GAP_MS, STITCH_MIN_PX, TRAJECTORY_POINTS,
+    VELOCITY_EMA_ALPHA, TrackFilter,
 )
 from src.traffic_monitor.traffic_rules.geometry import point_in_polygon, scale_point
 
@@ -29,12 +29,12 @@ MAX_IMGSZ = 960         # imgsz lớn nhất: ảnh sa bàn/HD vẫn đủ nét
 IMGSZ_MULTIPLE = 32
 
 __all__ = [
-    "TrackFilter", "box_to_frame", "point_in_roi", "roi_rect", "scene_polygons",
+    "TrackFilter", "box_to_frame", "box_in_roi", "point_in_roi", "roi_rect", "scene_polygons",
     "yolo_input_size", "adaptive_imgsz", "MAX_SIDE", "ROI_MARGIN", "MIN_ROI_SIDE",
     "MIN_IMGSZ", "MAX_CPU_IMGSZ", "MAX_IMGSZ", "MIN_TRACK_FRAMES", "SMOOTH_POINTS",
-    "LIVE_SMOOTH_ALPHA", "COAST_MOVING_MS", "COAST_STATIC_MS", "TRAJECTORY_POINTS",
-    "FORGET_AFTER_FRAMES", "STITCH_MAX_GAP_MS", "STITCH_MIN_PX", "MIN_VELOCITY_DT_MS",
-    "VELOCITY_EMA_ALPHA", "MAX_VELOCITY_PX_PER_MS",
+    "LIVE_SMOOTH_ALPHA", "NEW_TRACK_CONF", "COAST_MOVING_MS", "COAST_STATIC_MS",
+    "TRAJECTORY_POINTS", "FORGET_AFTER_FRAMES", "STITCH_MAX_GAP_MS", "STITCH_MIN_PX",
+    "MIN_VELOCITY_DT_MS", "VELOCITY_EMA_ALPHA", "MAX_VELOCITY_PX_PER_MS",
 ]
 
 
@@ -83,6 +83,16 @@ def box_to_frame(box, yolo_size, rect) -> list[int]:
 
 def point_in_roi(point, polygons) -> bool:
     return not polygons or any(point_in_polygon(point, polygon) for polygon in polygons)
+
+
+def box_in_roi(bbox, polygons) -> bool:
+    """Xe hợp lệ khi điểm đáy hoặc tâm thân nằm trong vùng đường/nút giao (hiện ngay ở mép đường)."""
+    if not polygons:
+        return True
+    cx = (bbox[0] + bbox[2]) // 2
+    cy = (bbox[1] + bbox[3]) // 2
+    by = bbox[3]
+    return point_in_roi([cx, by], polygons) or point_in_roi([cx, cy], polygons)
 
 
 def adaptive_imgsz(width: int, height: int, max_side: int = MAX_IMGSZ) -> int:

@@ -622,7 +622,7 @@ class Application {
       }
     };
     poll();
-    this.livePollInterval = setInterval(poll, 120);  // 8 Hz: đồng bộ nhanh hộp xe & vi phạm mới
+    this.livePollInterval = setInterval(poll, 80);  // ~12.5 Hz: giam toi da do tre hien o vuong & vi pham
   }
 
   stopLivePolling(keepServerDriven = false) {

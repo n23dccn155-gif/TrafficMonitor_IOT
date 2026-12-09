@@ -567,3 +567,94 @@ def test_live_stream_api_yields_mjpeg_frames(client):
         response.close()
     finally:
         camera.stop()
+
+
+@pytest.mark.django_db(transaction=True)
+def test_live_direct_predict_displays_frame1_id_without_early_rule_trigger(tmp_path):
+    """Chế độ predict trực tiếp: hiện nhãn ID:1 ngay ở Frame 1 nhưng RuleEngine chỉ chấm từ Frame 2."""
+    class FakeVal:
+        def __init__(self, v):
+            self.v = v
+
+        def item(self):
+            return self.v
+
+        def tolist(self):
+            return self.v
+
+    allow_frame2 = threading.Event()
+
+    class FakeDirectModel:
+        def __init__(self):
+            self.calls = 0
+
+        def predict(self, *args, **kwargs):
+            self.calls += 1
+            if self.calls == 2:
+                allow_frame2.wait(timeout=3)
+            # Frame 1: xe ở y=230; Frame 2: tiến tới y=250 (trước vạch y=260); Frame 3+: cắt qua vạch y=290.
+            y = 230 if self.calls == 1 else (250 if self.calls == 2 else 290)
+            box = SimpleNamespace(
+                id=None,
+                xyxy=[FakeVal([100, y - 40, 150, y])],
+                cls=FakeVal(2),
+                conf=FakeVal(0.25),
+            )
+            return [SimpleNamespace(boxes=[box], names={2: "car"})]
+
+    scene = SceneConfigRecord.objects.create(
+        scene_id="scene_direct_frame1", source_id="live", version=1,
+        data_json={
+            "scene_id": "scene_direct_frame1", "source_id": "live",
+            "reference_size": [640, 480],
+            "roads": {"A": {
+                "name": "A", "signal_group": "A", "center_boundary": [],
+                "direction_regions": [{
+                    "id": "A1", "name": "A1", "polygon": [[0, 0], [300, 0], [300, 480], [0, 480]],
+                    "allowed_direction": [0, 1],
+                }],
+                "stop_lines": [{"id": "stop_A1", "direction_region_id": "A1", "line": [[0, 260], [300, 260]]}],
+            }},
+        },
+    )
+    camera = DroidCamManager.get_instance()
+    manager = LiveProcessingManager.get_instance()
+    camera.connect("mock://droidcam")
+    manager.stop()
+    prev = (manager._model, manager._model_error, manager._model_backend, manager._model_ready.is_set())
+    fake_model = FakeDirectModel()
+    try:
+        manager._model = (fake_model, "cpu")
+        manager._model_error = ""
+        manager._model_backend = "onnx"
+        manager._model_ready.set()
+        with patch.object(manager, "prepare"), override_settings(MEDIA_ROOT=tmp_path):
+            run_id = manager.start(scene, {"mode": "manual", "phase": "B_GREEN"})["run_id"]
+            deadline = time.monotonic() + 3
+            while time.monotonic() < deadline:
+                st1 = manager.get_status()
+                if st1["status"] == "RUNNING" and st1["frame"] and st1["frame"]["frame_index"] == 0:
+                    break
+                time.sleep(0.02)
+            frame1_tracks = manager.get_status()["frame"]["tracks"]
+            assert len(frame1_tracks) == 1
+            assert frame1_tracks[0]["track_id"] == 1
+            assert frame1_tracks[0]["confirmed"] is False
+            assert manager.get_status()["live_violations"] == []
+
+            allow_frame2.set()
+            deadline = time.monotonic() + 3
+            while time.monotonic() < deadline:
+                st2 = manager.get_status()
+                if st2["live_violations"] and st2["event_count"] == 1:
+                    break
+                time.sleep(0.03)
+            assert len(manager.get_status()["live_violations"]) == 1
+            assert ViolationEventRecord.objects.filter(rule_run_id=run_id, track_id=1).exists()
+    finally:
+        allow_frame2.set()
+        manager.stop()
+        camera.stop()
+        manager._model, manager._model_error, manager._model_backend = prev[0], prev[1], prev[2]
+        if not prev[3]:
+            manager._model_ready.clear()

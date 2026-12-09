@@ -88,4 +88,22 @@ player.setLiveFrame({
 });
 assert.equal(player._hasActiveLerp(), true);
 
+// Lead Prediction: detection with inference_ms + velocity shifts forward, bounded and clamped;
+// prediction (coasted) tracks must NOT shift forward.
+const leadDetection = player._leadBbox(
+  { bbox_xyxy: [100, 100, 140, 140], velocity_px_per_ms: [0.5, 0.0], observation_kind: "detection" },
+  { inference_ms: 200, processing_size: [320, 240] }
+);
+assert.ok(leadDetection[0] > 100 && leadDetection[2] > 140, "moving detection should lead forward");
+const clampedRight = player._leadBbox(
+  { bbox_xyxy: [290, 100, 320, 140], velocity_px_per_ms: [1.0, 0.0], observation_kind: "detection" },
+  { inference_ms: 200, processing_size: [320, 240] }
+);
+assert.equal(clampedRight[2], 320);
+const staticPrediction = player._leadBbox(
+  { bbox_xyxy: [100, 100, 140, 140], velocity_px_per_ms: [0.5, 0.0], observation_kind: "prediction" },
+  { inference_ms: 200, processing_size: [320, 240] }
+);
+assert.deepEqual(staticPrediction, [100, 100, 140, 140]);
+
 console.log("live overlay mapping, opacity and detection boxes OK");
