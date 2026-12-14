@@ -1,10 +1,11 @@
+from types import SimpleNamespace
 import cv2
 import numpy as np
 
 from monitor.services.input_optimizer import (
-    FORGET_AFTER_FRAMES, LIVE_NEW_TRACK_CONF, STITCH_MAX_GAP_MS, TabletopRoadDetector,
-    TrackFilter, adaptive_imgsz, box_in_roi, box_to_frame, is_usable_tabletop_proxy_box,
-    point_in_roi, roi_rect, scene_polygons, yolo_input_size,
+    FORGET_AFTER_FRAMES, LIVE_NEW_TRACK_CONF, STITCH_MAX_GAP_MS, SurfaceVehicleVerifier,
+    TabletopRoadDetector, TrackFilter, adaptive_imgsz, box_in_roi, box_to_frame,
+    is_usable_tabletop_proxy_box, point_in_roi, roi_rect, scene_polygons, yolo_input_size,
 )
 from src.traffic_monitor.traffic_rules.schemas import SceneConfig
 
@@ -634,3 +635,153 @@ def test_tabletop_road_detector_finds_low_contrast_car_and_skips_dark_or_yolo_co
     fx1, fy1, fx2, fy2 = found[0]
     assert 595 <= fx1 <= 625 and 680 <= fx2 <= 710
     assert 195 <= fy1 <= 215 and 245 <= fy2 <= 265
+
+
+def test_tabletop_road_detector_ignores_led_glare_halo():
+    """Quầng sáng đèn LED xanh/đỏ chiếu lên mặt đường trắng không bị tách thành ứng viên xe."""
+    detector = TabletopRoadDetector()
+    rois = [[[80, 60], [720, 60], [720, 420], [80, 420]]]
+    road = np.full((480, 800, 3), 215, dtype=np.uint8)
+    # Vẽ quầng LED xanh lá chói ở tâm + mờ dần ra ngoài (sáng hơn mặt đường nền)
+    glow = np.zeros_like(road, dtype=np.float32)
+    cv2.circle(glow, (400, 240), 12, (30, 255, 30), -1)
+    glow = cv2.GaussianBlur(glow, (41, 41), 0)
+    road = np.clip(road.astype(np.float32) + glow * 0.9, 0, 255).astype(np.uint8)
+    cv2.circle(road, (400, 240), 6, (190, 255, 190), -1)
+    assert detector.detect(road, rois) == []
+
+
+def test_surface_vehicle_verifier_accepts_only_real_vehicles_and_caches():
+    """SurfaceVehicleVerifier chỉ nhận lớp xe thật ở tâm crop, loại vật lạ/person áp đảo, và cache đúng."""
+    class FakeVal:
+        def __init__(self, v):
+            self.v = v
+
+        def item(self):
+            return self.v
+
+        def tolist(self):
+            return self.v
+
+    class FakeVerifierModel:
+        def __init__(self, mode="car"):
+            self.mode = mode
+            self.calls = 0
+
+        def predict(self, views, *args, **kwargs):
+            self.calls += 1
+            batch = views if isinstance(views, list) else [views]
+            out = []
+            for view in batch:
+                h, w = view.shape[:2]
+                if self.mode == "car":
+                    boxes = [SimpleNamespace(xyxy=[FakeVal([w * 0.25, h * 0.25, w * 0.75, h * 0.75])], cls=FakeVal(2), conf=FakeVal(0.42))]
+                elif self.mode == "person_dominant":
+                    boxes = [
+                        SimpleNamespace(xyxy=[FakeVal([w * 0.25, h * 0.25, w * 0.75, h * 0.75])], cls=FakeVal(0), conf=FakeVal(0.75)),
+                        SimpleNamespace(xyxy=[FakeVal([w * 0.25, h * 0.25, w * 0.75, h * 0.75])], cls=FakeVal(3), conf=FakeVal(0.18)),
+                    ]
+                elif self.mode == "off_center":
+                    boxes = [SimpleNamespace(xyxy=[FakeVal([0, 0, w * 0.25, h * 0.25])], cls=FakeVal(2), conf=FakeVal(0.90))]
+                else:
+                    boxes = []
+                out.append(SimpleNamespace(boxes=boxes, names={0: "person", 2: "car", 3: "motorcycle"}))
+            return out
+
+    frame_dark = _frame_with_boxes([((120, 100, 190, 150), (30, 30, 35))], size=(300, 400))
+    frame_red = _frame_with_boxes([((120, 100, 190, 150), (20, 20, 230))], size=(300, 400))
+
+    # 1) Không có lớp xe -> từ chối và cache lần 2 (không gọi lại model)
+    v = SurfaceVehicleVerifier()
+    m_empty = FakeVerifierModel("empty")
+    assert v.verify(m_empty, "cpu", "pytorch", frame_dark, [[120, 100, 190, 150]], now_ms=100) == []
+    assert m_empty.calls == 1
+    assert v.verify(m_empty, "cpu", "pytorch", frame_dark, [[120, 100, 190, 150]], now_ms=300) == []
+    assert m_empty.calls == 1  # trúng cache từ chối
+
+    # Đổi sang xe màu đỏ ở cùng chỗ -> cache miss vì ngoại hình đổi -> xác minh thành 'car'
+    m_car = FakeVerifierModel("car")
+    verified = v.verify(m_car, "cpu", "pytorch", frame_red, [[120, 100, 190, 150]], now_ms=500)
+    assert len(verified) == 1
+    assert verified[0]["vehicle_type"] == "car"
+    assert verified[0]["class_confidence"] == 0.42
+    assert m_car.calls == 1
+
+    # 2) Lớp person áp đảo (0.75 >= 2*0.18) -> từ chối
+    v2 = SurfaceVehicleVerifier()
+    assert v2.verify(FakeVerifierModel("person_dominant"), "cpu", "pytorch", frame_dark, [[120, 100, 190, 150]], now_ms=100) == []
+
+    # 3) Xe nằm lệch góc padding (không nằm ở tâm ứng viên) -> từ chối
+    v3 = SurfaceVehicleVerifier()
+    assert v3.verify(FakeVerifierModel("off_center"), "cpu", "pytorch", frame_dark, [[120, 100, 190, 150]], now_ms=100) == []
+
+
+def test_swapping_different_colored_car_at_exact_same_slot_gets_new_id():
+    """Nhấc xe đỏ ra và đặt xe xanh vào ĐÚNG vị trí cũ (IoU=1.0) trong vòng 4s -> phải cấp ID mới;
+    đặt lại ĐÚNG xe đỏ cũ trong vòng 4s -> nhận lại ID cũ."""
+    red, blue = (20, 20, 235), (235, 30, 20)
+    frame_red = _frame_with_boxes([((100, 60, 160, 110), red)], size=(200, 320))
+    frame_blue = _frame_with_boxes([((100, 60, 160, 110), blue)], size=(200, 320))
+
+    tracks = TrackFilter(min_frames=2, smooth_points=1, new_track_conf=LIVE_NEW_TRACK_CONF)
+    for fidx in range(3):
+        tracks.next_frame()
+        st = tracks.update_frame(
+            [{"raw_id": None, "class_confidence": 0.6, "vehicle_type": "car",
+              "bbox_xyxy": [100, 60, 160, 110], "point": [130, 110]}],
+            now_ms=fidx * 100, frame=frame_red, direct_tracking=True,
+        )
+    assert st[0]["track_id"] == 1
+
+    # Tráo sang xe XANH ở đúng cùng bbox sau 150ms (active_lock) -> KHÔNG được ăn ID:1
+    tracks.next_frame()
+    st_blue_fast = tracks.update_frame(
+        [{"raw_id": None, "class_confidence": 0.6, "vehicle_type": "car",
+          "bbox_xyxy": [100, 60, 160, 110], "point": [130, 110]}],
+        now_ms=350, frame=frame_blue, direct_tracking=True,
+    )
+    assert st_blue_fast[0]["track_id"] != 1
+
+    # Nhấc xe xanh đi, đặt lại ĐÚNG xe ĐỎ cũ vào vị trí cũ sau 1200ms -> nhận lại ID:1
+    tracks.next_frame()
+    st_red_back = tracks.update_frame(
+        [{"raw_id": None, "class_confidence": 0.6, "vehicle_type": "car",
+          "bbox_xyxy": [100, 60, 160, 110], "point": [130, 110]}],
+        now_ms=1400, frame=frame_red, direct_tracking=True,
+    )
+    assert st_red_back[0]["track_id"] == 1
+
+
+def test_hidden_tentative_flicker_reclaims_id_and_unconfirmed_expires_fast():
+    """Nhiễu 1 frame ẩn (surface) tự thu hồi ID để không nhảy số; track chưa xác nhận không nối quá 1s."""
+    tracks = TrackFilter(min_frames=2, smooth_points=1, new_track_conf=LIVE_NEW_TRACK_CONF)
+    # Frame 1: box surface ẩn nhấp nháy 1 frame (nhận tạm ID=1)
+    tracks.next_frame()
+    s1 = tracks.update_frame(
+        [{"raw_id": None, "class_confidence": 0.4, "vehicle_type": "car",
+          "bbox_xyxy": [50, 50, 100, 90], "point": [75, 90], "hidden_tentative": True}],
+        now_ms=0, direct_tracking=True,
+    )
+    assert s1[0]["track_id"] == 1 and s1[0]["confirmed"] is False
+
+    # 3 frame trống tiếp theo -> track ẩn tự hủy và trả lại bộ đếm ID về 1
+    for _ in range(3):
+        tracks.next_frame()
+    assert 1 not in tracks._tracks
+
+    # Xe thật xuất hiện ở chỗ khác -> vẫn nhận ID=1 (không bị nhảy cóc lên ID=2)
+    s_real = tracks.update_frame(
+        [{"raw_id": None, "class_confidence": 0.7, "vehicle_type": "car",
+          "bbox_xyxy": [200, 120, 260, 170], "point": [230, 170]}],
+        now_ms=300, direct_tracking=True,
+    )
+    assert s_real[0]["track_id"] == 1
+
+    # Track chưa xác nhận (tuổi 1) mất > 1200ms -> không được nối sang xe mới ở cùng vị trí
+    tracks.next_frame()
+    s_after_gap = tracks.update_frame(
+        [{"raw_id": None, "class_confidence": 0.7, "vehicle_type": "car",
+          "bbox_xyxy": [200, 120, 260, 170], "point": [230, 170]}],
+        now_ms=1600, direct_tracking=True,
+    )
+    assert s_after_gap[0]["track_id"] == 2

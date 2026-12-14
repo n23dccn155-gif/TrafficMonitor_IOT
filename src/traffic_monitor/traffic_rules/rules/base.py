@@ -94,6 +94,8 @@ class BaseRule(ABC):
             self._track_history.pop(key, None)
             self._locked_at_ms.pop(key, None)
             self._compliant_since_ms.pop(key, None)
+            if self.rearm_cooldown_ms is not None:
+                self._states.pop(key, None)
         return len(stale_keys)
 
     @abstractmethod

@@ -25,9 +25,8 @@ from .evidence_service import render_violation_evidence_from_frame
 from .live_signal_timer import LiveSignalTimer, parse_signal_config
 from .input_optimizer import (
     LIVE_DETECT_CLASSES, LIVE_NEW_TRACK_CONF, LIVE_SMOOTH_ALPHA, MAX_CPU_IMGSZ,
-    TABLETOP_PROXY_CLASSES, VEHICLE_CLASSES, TabletopRoadDetector, TrackFilter,
-    adaptive_imgsz, box_in_roi, box_to_frame, is_usable_tabletop_proxy_box,
-    roi_rect, scene_polygons, yolo_input_size,
+    SurfaceVehicleVerifier, TabletopRoadDetector, TrackFilter, VEHICLE_CLASSES,
+    adaptive_imgsz, box_in_roi, box_to_frame, roi_rect, scene_polygons, yolo_input_size,
 )
 
 TRACKER_CONFIG = str(Path(__file__).with_name("bytetrack_live.yaml"))
@@ -336,6 +335,7 @@ class LiveProcessingManager:
                 new_track_conf=LIVE_NEW_TRACK_CONF,
             )
             road_detector = TabletopRoadDetector()
+            surface_verifier = SurfaceVehicleVerifier()
             roi_cache = {}  # kích thước frame -> (polygons, rect); camera có thể đổi độ phân giải khi nối lại
             last_roi_size = None
             start_ms = self._start_monotonic_ms
@@ -356,6 +356,7 @@ class LiveProcessingManager:
                 if last_camera_timestamp and camera_timestamp - last_camera_timestamp > 3000:
                     # A reconnect starts a fresh local-ID space and rule segment.
                     track_filter.clear()
+                    surface_verifier.clear()
                     model_reset = False
                     segment_index += 1
                 last_camera_timestamp = camera_timestamp
@@ -417,7 +418,7 @@ class LiveProcessingManager:
                         else adaptive_imgsz(yolo_width, yolo_height, max_side=MAX_CPU_IMGSZ)
                     )
                     yolo_frame = cv2.resize(source_frame[ry1:ry2, rx1:rx2], yolo_size, interpolation=cv2.INTER_AREA)
-                    detect_classes = LIVE_DETECT_CLASSES if roi_polygons else list(VEHICLE_CLASSES)
+                    detect_classes = list(LIVE_DETECT_CLASSES)
                     try:
                         infer_started = time.perf_counter()
                         with self._model_lock:
@@ -437,7 +438,6 @@ class LiveProcessingManager:
                                     yolo_frame, persist=True, tracker=TRACKER_CONFIG, classes=detect_classes,
                                     conf=DETECT_CONF, imgsz=imgsz, agnostic_nms=True, device=device, verbose=False,
                                 )[0]
-                        inference_ms = round((time.perf_counter() - infer_started) * 1000)
                         boxes = result.boxes
                         raw_box_count = len(boxes) if boxes is not None else 0
                         without_track_id = (
@@ -450,18 +450,13 @@ class LiveProcessingManager:
                                 yolo_box = [int(round(v)) for v in box.xyxy[0].tolist()]
                                 cls_id = int(box.cls.item())
                                 conf = float(box.conf.item())
-                                if cls_id in TABLETOP_PROXY_CLASSES:
-                                    if not roi_polygons or not is_usable_tabletop_proxy_box(
-                                        yolo_box, yolo_width, yolo_height, conf
-                                    ):
-                                        rejected_box_count += 1
-                                        continue
-                                    vehicle_type = "car"
-                                else:
-                                    if not is_usable_vehicle_box(yolo_box, yolo_width, yolo_height):
-                                        rejected_box_count += 1
-                                        continue
-                                    vehicle_type = result.names[cls_id]
+                                if cls_id not in VEHICLE_CLASSES:
+                                    rejected_box_count += 1
+                                    continue
+                                if not is_usable_vehicle_box(yolo_box, yolo_width, yolo_height):
+                                    rejected_box_count += 1
+                                    continue
+                                vehicle_type = result.names[cls_id]
                                 mapped_box = box_to_frame(yolo_box, yolo_size, roi)
                                 x1, y1, x2, y2 = mapped_box
                                 point = [(x1 + x2) // 2, y2]
@@ -477,22 +472,22 @@ class LiveProcessingManager:
                                     "bbox_xyxy": mapped_box,
                                     "point": point,
                                 })
-                        if roi_polygons:
+                        if roi_polygons and use_direct:
                             surface_boxes = road_detector.detect(
                                 source_frame,
                                 roi_polygons,
                                 exclude_boxes=[d["bbox_xyxy"] for d in frame_detections],
                             )
-                            surface_detection_count = len(surface_boxes)
-                            for sbox in surface_boxes:
-                                frame_detections.append({
-                                    "raw_id": None,
-                                    "vehicle_type": "car",
-                                    "class_confidence": LIVE_NEW_TRACK_CONF,
-                                    "bbox_xyxy": sbox,
-                                    "point": [(sbox[0] + sbox[2]) // 2, sbox[3]],
-                                    "detector": "surface",
-                                })
+                            verified_surface = surface_verifier.verify(
+                                model, device, model_backend, source_frame, surface_boxes,
+                                timestamp_ms, lock=self._model_lock, stop_event=stop_event,
+                            )
+                            surface_detection_count = len(verified_surface)
+                            rejected_box_count += max(0, len(surface_boxes) - surface_detection_count)
+                            for sdet in verified_surface:
+                                sdet["hidden_tentative"] = True
+                                frame_detections.append(sdet)
+                        inference_ms = round((time.perf_counter() - infer_started) * 1000)
                         # Một lần cho cả frame: gán/ghép ID trực tiếp từ Frame 1 khi use_direct=True.
                         states = track_filter.update_frame(
                             frame_detections, timestamp_ms, frame=source_frame, direct_tracking=use_direct,

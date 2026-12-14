@@ -29,8 +29,11 @@ SMOOTH_POINTS = 3           # số điểm chân dùng để tính trung bình t
 LIVE_SMOOTH_ALPHA = 0.78    # EMA nhanh cho live: lọc rung nhẹ nhưng không trễ cắt vạch
 NEW_TRACK_CONF = 0.20       # ngưỡng tối thiểu để detection mới tự khởi tạo track trực tiếp
 TRAJECTORY_POINTS = 60
-FORGET_AFTER_FRAMES = 300   # quên track đã mất quá lâu để bộ nhớ không tăng mãi
-STITCH_MAX_GAP_MS = 4000    # track mất lâu hơn mức này thì không nối ID nữa
+FORGET_AFTER_FRAMES = 300        # quên track đã mất quá lâu để bộ nhớ không tăng mãi
+UNCONFIRMED_FORGET_AFTER_FRAMES = 15  # track chưa xác nhận (nhiễu 1 frame) tự hủy sớm
+HIDDEN_TENTATIVE_FORGET_FRAMES = 2    # box mặt đường ẩn ở frame 1 biến mất -> hủy ngay và trả ID
+UNCONFIRMED_STITCH_MAX_GAP_MS = 1000  # track chưa xác nhận chỉ nối trong 1s, không giữ 4s
+STITCH_MAX_GAP_MS = 4000         # track mất lâu hơn mức này thì không nối ID nữa
 BRIDGE_MAX_GAP_MS = 1200    # cửa sổ nối box rớt conf (raw_id is None)
 COAST_MOVING_MS = 1600      # giữ nhãn hiển thị khi xe đang chạy bị rớt frame
 COAST_STATIC_MS = 2000      # giữ nhãn hiển thị khi xe đứng yên (chờ đèn đỏ) bị rớt frame
@@ -78,7 +81,9 @@ APPEARANCE_EMA_ALPHA = 0.2
 
 MAX_AREA_RATIO = 2.8           # box đổi diện tích quá nhiều là xe khác
 MAX_APPEARANCE_DIST = 0.38
-IOU_BYPASS_APPEARANCE = 0.40   # box trùng khít thì bỏ qua kiểm tra màu
+IOU_BYPASS_APPEARANCE = 0.40   # ngưỡng IoU cao cho phép nới nhẹ độ lệch màu khi rung sáng liên tiếp
+HIGH_IOU_MAX_APPEARANCE_DIST = 0.52  # trần màu tối đa ngay cả khi trùng khít (chống tráo xe khác màu)
+HIGH_IOU_BYPASS_MAX_GAP_MS = 250     # mất dấu > 250ms phải khớp màu chặt dù đặt lại đúng vị trí cũ
 BRIDGE_MAX_AREA_RATIO = 2.2
 BRIDGE_MAX_APPEARANCE_DIST = 0.38
 BRIDGE_MIN_IOU = 0.30
@@ -175,14 +180,26 @@ class TrackFilter:
         self._next_direct_id = 1
 
     def next_frame(self):
-        """Gọi mỗi frame; quên các track đã mất lâu để bộ nhớ không tăng mãi."""
+        """Gọi mỗi frame; quên track mất lâu và thu hồi ID của box ẩn 1-frame chưa từng hiển thị."""
         self._frame += 1
-        stale = {
-            tid for tid, track in self._tracks.items()
-            if self._frame - max(track["last_seen"], track.get("last_alive_frame", track["last_seen"])) > FORGET_AFTER_FRAMES
-        }
+        stale: set[int] = set()
+        reclaimed_hidden: set[int] = set()
+        for tid, track in self._tracks.items():
+            idle = self._frame - max(track["last_seen"], track.get("last_alive_frame", track["last_seen"]))
+            unconfirmed = track["age"] < self.min_frames
+            if unconfirmed and track.get("hidden_tentative"):
+                if idle > HIDDEN_TENTATIVE_FORGET_FRAMES:
+                    stale.add(tid)
+                    reclaimed_hidden.add(tid)
+            elif unconfirmed:
+                if idle > UNCONFIRMED_FORGET_AFTER_FRAMES:
+                    stale.add(tid)
+            elif idle > FORGET_AFTER_FRAMES:
+                stale.add(tid)
         for tid in stale:
             del self._tracks[tid]
+        while self._next_direct_id > 1 and (self._next_direct_id - 1) in reclaimed_hidden:
+            self._next_direct_id -= 1
         self._alias = {raw: tid for raw, tid in self._alias.items() if tid not in stale}
 
     @staticmethod
@@ -386,8 +403,14 @@ class TrackFilter:
                 return None
             max_dist = (0.45 * diag) if speed < COAST_STATIC_SPEED else max(35.0, ACTIVE_LOCK_MAX_DIST_DIAG * diag)
             if iou >= ACTIVE_LOCK_MIN_IOU:
-                if appearance is not None and track_appearance is not None and iou < 0.45 and appearance_distance > ACTIVE_LOCK_MAX_APP_DIST:
-                    return None
+                if appearance is not None and track_appearance is not None:
+                    max_app = (
+                        HIGH_IOU_MAX_APPEARANCE_DIST
+                        if (iou >= 0.45 and gap_ms <= HIGH_IOU_BYPASS_MAX_GAP_MS)
+                        else ACTIVE_LOCK_MAX_APP_DIST
+                    )
+                    if appearance_distance > max_app:
+                        return None
             elif distance <= max_dist:
                 max_app = 0.35 if speed < COAST_STATIC_SPEED else ACTIVE_LOCK_MAX_APP_DIST
                 if appearance is not None and track_appearance is not None and appearance_distance > max_app:
@@ -441,7 +464,12 @@ class TrackFilter:
         if area_ratio is not None and area_ratio > area_limit:
             return None
         if appearance is not None and track_appearance is not None:
-            if appearance_distance > appearance_limit and iou < IOU_BYPASS_APPEARANCE:
+            effective_app_limit = (
+                max(appearance_limit, HIGH_IOU_MAX_APPEARANCE_DIST)
+                if (iou >= IOU_BYPASS_APPEARANCE and gap_ms <= HIGH_IOU_BYPASS_MAX_GAP_MS)
+                else appearance_limit
+            )
+            if appearance_distance > effective_app_limit:
                 return None
         size_norm_dist = distance / max(diag, 50.0)
         return (
@@ -489,10 +517,14 @@ class TrackFilter:
                 if eff_last_ms is None:
                     continue
                 gap_ms = float(now_ms - eff_last_ms)
+                eff_max_gap = (
+                    min(max_gap_ms, float(UNCONFIRMED_STITCH_MAX_GAP_MS))
+                    if track["age"] < self.min_frames else max_gap_ms
+                )
                 if active_lock_only:
-                    if not (0 <= gap_ms <= ACTIVE_LOCK_GAP_MS or (track.get("static_locked") and 0 <= gap_ms <= max_gap_ms)):
+                    if not (0 <= gap_ms <= ACTIVE_LOCK_GAP_MS or (track.get("static_locked") and 0 <= gap_ms <= eff_max_gap)):
                         continue
-                elif not 0 <= gap_ms <= max_gap_ms:
+                elif not 0 <= gap_ms <= eff_max_gap:
                     continue
             candidates.append((stable_id, track, gap_ms))
         return candidates
@@ -656,7 +688,8 @@ class TrackFilter:
             claimed.add(entry["stable"])
 
     # ------------------------------------------------------------------ trạng thái
-    def _observe(self, stable_id, vehicle_type, point, bbox, now_ms, appearance=None, template=None) -> dict:
+    def _observe(self, stable_id, vehicle_type, point, bbox, now_ms, appearance=None,
+                 template=None, hidden_tentative: bool = False) -> dict:
         track = self._tracks.get(stable_id)
         if track is None:
             track = self._tracks[stable_id] = {
@@ -666,6 +699,7 @@ class TrackFilter:
                 "velocity": (0.0, 0.0),
                 "appearance": None,
                 "template": None,
+                "hidden_tentative": bool(hidden_tentative),
             }
         if now_ms is not None:
             if "vel_ms" not in track:
@@ -707,6 +741,8 @@ class TrackFilter:
         if template is not None:
             track["template"] = template
         track["age"] += 1
+        if track["age"] >= self.min_frames or not hidden_tentative:
+            track["hidden_tentative"] = False
         track["last_seen"] = self._frame
         track["last_alive_frame"] = self._frame
         track["missed_frames"] = 0
@@ -1031,6 +1067,7 @@ class TrackFilter:
                 "template": self._extract_template(frame, bbox),
                 "stable": None,
                 "bridged": False,
+                "hidden_tentative": bool(detection.get("hidden_tentative", False)),
                 # Không có toạ độ thì không thể ghép: giữ nguyên trạng thái untracked.
                 "skip": bbox is None and point is None,
             })
@@ -1059,6 +1096,7 @@ class TrackFilter:
             state = self._observe(
                 entry["stable"], entry["vehicle_type"], entry["point"],
                 entry["bbox"], now_ms, entry["appearance"], entry["template"],
+                hidden_tentative=entry["hidden_tentative"],
             )
             state["bridged"] = entry["bridged"]
             results.append(state)

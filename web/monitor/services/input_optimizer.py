@@ -19,7 +19,7 @@ from src.traffic_monitor.track_stabilizer import (
     COAST_MOVING_MS, COAST_STATIC_MS, FORGET_AFTER_FRAMES, LIVE_SMOOTH_ALPHA,
     MAX_VELOCITY_PX_PER_MS, MIN_TRACK_FRAMES, MIN_VELOCITY_DT_MS, NEW_TRACK_CONF,
     SMOOTH_POINTS, STITCH_MAX_GAP_MS, STITCH_MIN_PX, TRAJECTORY_POINTS,
-    VELOCITY_EMA_ALPHA, TrackFilter,
+    VELOCITY_EMA_ALPHA, TrackFilter, _appearance_distance, _box_iou,
 )
 from src.traffic_monitor.traffic_rules.geometry import point_in_polygon, scale_point
 
@@ -32,16 +32,28 @@ MAX_IMGSZ = 960         # imgsz lớn nhất: ảnh sa bàn/HD vẫn đủ nét
 IMGSZ_MULTIPLE = 32
 
 VEHICLE_CLASSES = (2, 3, 5, 7)
-TABLETOP_PROXY_CLASSES = (28, 64, 65, 67)  # suitcase, mouse, remote, cell phone
-LIVE_DETECT_CLASSES = sorted((*VEHICLE_CLASSES, *TABLETOP_PROXY_CLASSES))
+TABLETOP_PROXY_CLASSES: tuple[int, ...] = ()  # đã tắt ánh xạ mù suitcase/mouse/remote/cell phone -> car
+LIVE_DETECT_CLASSES = list(VEHICLE_CLASSES)
 PROXY_MIN_CONF = 0.14
 PROXY_MIN_AREA_RATIO = 0.0015
 PROXY_MAX_AREA_RATIO = 0.10
 PROXY_MAX_ASPECT_RATIO = 4.5
-LIVE_NEW_TRACK_CONF = 0.13
+LIVE_NEW_TRACK_CONF = 0.15
+
+SURFACE_VERIFY_CONF = 0.15              # ngưỡng YOLO lớp xe thật để xác minh box đề xuất mặt đường
+SURFACE_VERIFY_PREDICT_CONF = 0.12      # ngưỡng predict nội bộ khi quét crop để đọc cả lớp đối thủ
+SURFACE_VERIFY_IMGSZ = 256              # kích thước crop gửi vào PyTorch YOLO (~8ms/crop trên CPU)
+SURFACE_REJECT_NON_VEHICLE_CONF = 0.50  # nếu lớp không phải xe >= ngưỡng này và áp đảo -> từ chối
+SURFACE_REJECT_NON_VEHICLE_RATIO = 2.0
+SURFACE_MAX_CANDIDATES = 8
+SURFACE_CACHE_TTL_MS = 1200
+SURFACE_CACHE_MIN_IOU = 0.72
+SURFACE_CACHE_MAX_APP_DIST = 0.22
+SURFACE_POS_CACHE_MAX_HITS = 4
 
 __all__ = [
-    "TrackFilter", "TabletopRoadDetector", "box_to_frame", "box_in_roi", "point_in_roi",
+    "TrackFilter", "TabletopRoadDetector", "SurfaceVehicleVerifier",
+    "box_to_frame", "box_in_roi", "point_in_roi",
     "roi_rect", "scene_polygons", "yolo_input_size", "adaptive_imgsz",
     "is_usable_tabletop_proxy_box", "MAX_SIDE", "ROI_MARGIN", "MIN_ROI_SIDE",
     "MIN_IMGSZ", "MAX_CPU_IMGSZ", "MAX_IMGSZ", "MIN_TRACK_FRAMES", "SMOOTH_POINTS",
@@ -49,6 +61,7 @@ __all__ = [
     "COAST_STATIC_MS", "TRAJECTORY_POINTS", "FORGET_AFTER_FRAMES", "STITCH_MAX_GAP_MS",
     "STITCH_MIN_PX", "MIN_VELOCITY_DT_MS", "VELOCITY_EMA_ALPHA", "MAX_VELOCITY_PX_PER_MS",
     "VEHICLE_CLASSES", "TABLETOP_PROXY_CLASSES", "LIVE_DETECT_CLASSES",
+    "SURFACE_VERIFY_CONF", "SURFACE_VERIFY_IMGSZ",
 ]
 
 
@@ -145,16 +158,17 @@ def adaptive_imgsz(width: int, height: int, max_side: int = MAX_IMGSZ) -> int:
 
 
 class TabletopRoadDetector:
-    """Bộ phát hiện bổ trợ vật thể trên mặt đường trắng sa bàn khi YOLO bỏ sót.
+    """Bộ đề xuất vùng vật thể trên mặt đường trắng sa bàn khi YOLO toàn khung bỏ sót.
 
-    Chỉ hoạt động khi nền đường đủ sáng (``median(V) >= 120``) và đã vẽ ROI đường,
-    tự động che vùng YOLO đã bắt được trước khi tách contour để không trùng lặp
-    và tự tách được 2 xe đứng gần nhau.
+    Chỉ hoạt động khi nền đường đủ sáng (``median(V) >= 120``) và đã vẽ ROI đường.
+    Các box đề xuất từ đây KHÔNG tự gán là xe mà phải qua ``SurfaceVehicleVerifier``
+    xác minh bằng YOLO lớp xe thật để tránh nhận nhầm vật lạ, bóng tay hay quầng đèn LED.
     """
 
     SURFACE_SCALE = 0.35
     SURFACE_MIN_ROAD_V = 120.0
     SURFACE_MIN_DIFF = 20.0
+    SURFACE_COLOR_MIN_DIFF = 8.0
     SURFACE_MIN_AREA_RATIO = 0.0014
     SURFACE_MAX_AREA_RATIO = 0.08
     SURFACE_MAX_ASPECT = 3.5
@@ -164,7 +178,8 @@ class TabletopRoadDetector:
     def __init__(self):
         self._mask_cache: dict[tuple, tuple[int, int, np.ndarray]] = {}
         self._open_kernel = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (3, 3))
-        self._close_kernel = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (7, 7))
+        self._close_kernel = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (5, 5))
+        self._halo_kernel = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (9, 9))
         self._bg_kernel = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (9, 9))
         self._erode_kernel = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (7, 7))
 
@@ -208,11 +223,17 @@ class TabletopRoadDetector:
         diff = bg_v - v_ch.astype(np.float32)
 
         yellow_tape = (h_ch >= 14) & (h_ch <= 40) & (s_ch >= 60) & (v_ch >= 95)
-        led_glare = (v_ch >= 225) & (s_ch >= 55)
+        # Loại cả lõi chói lẫn quầng tán xạ xanh/đỏ của đèn LED chiếu lên mặt đường trắng.
+        bright_led = (v_ch >= 230) & (s_ch >= 40)
+        led_halo = cv2.dilate(bright_led.astype(np.uint8) * 255, self._halo_kernel) > 0
+        # Vật thể có màu thật nằm trên đường trắng vẫn tối hơn nền đường (diff >= 8);
+        # ánh sáng LED chiếu lên giấy trắng làm nền sáng lên (diff <= 5) -> bị loại.
+        colored_fg = (s_ch >= 75) & (v_ch < 210) & (diff >= self.SURFACE_COLOR_MIN_DIFF) & (~led_halo)
         fg = (
-            ((diff >= self.SURFACE_MIN_DIFF) | ((s_ch >= 75) & (~led_glare) & (v_ch < 215)))
+            ((diff >= self.SURFACE_MIN_DIFF) | colored_fg)
             & (eroded_mask > 0)
             & (~yellow_tape)
+            & (~led_halo)
         )
         fg_u8 = fg.astype(np.uint8) * 255
 
@@ -262,3 +283,249 @@ class TabletopRoadDetector:
                 continue
             boxes.append(cand)
         return boxes
+
+
+_DEFAULT_VEHICLE_NAMES = {2: "car", 3: "motorcycle", 5: "bus", 7: "truck"}
+
+
+class SurfaceVehicleVerifier:
+    """Xác minh box đề xuất từ ``TabletopRoadDetector`` bằng YOLO chỉ với lớp xe thật.
+
+    Không bao giờ tự gán vật thể bất kỳ trên đường là ``car``. Mỗi ứng viên được cắt kèm
+    lề và xoay về phương ngang (``0°/180°`` hoặc ``90°/270°``, cả 4 hướng nếu gần vuông)
+    để YOLO (COCO) nhận đúng xe mô hình đặt dọc/chéo trên sa bàn, đồng thời loại bỏ nếu
+    không có lớp xe thật đạt ngưỡng hoặc bị lớp không phải xe áp đảo mạnh.
+    """
+
+    def __init__(
+        self,
+        min_conf: float = SURFACE_VERIFY_CONF,
+        predict_conf: float = SURFACE_VERIFY_PREDICT_CONF,
+        imgsz: int = SURFACE_VERIFY_IMGSZ,
+        reject_non_vehicle_conf: float = SURFACE_REJECT_NON_VEHICLE_CONF,
+        reject_non_vehicle_ratio: float = SURFACE_REJECT_NON_VEHICLE_RATIO,
+        max_candidates: int = SURFACE_MAX_CANDIDATES,
+        cache_ttl_ms: int = SURFACE_CACHE_TTL_MS,
+    ):
+        self.min_conf = float(min_conf)
+        self.predict_conf = float(predict_conf)
+        self.imgsz = int(imgsz)
+        self.reject_non_vehicle_conf = float(reject_non_vehicle_conf)
+        self.reject_non_vehicle_ratio = float(reject_non_vehicle_ratio)
+        self.max_candidates = max(1, int(max_candidates))
+        self.cache_ttl_ms = int(cache_ttl_ms)
+        self._cache: list[dict] = []
+        self._app_extractor = TrackFilter(min_frames=1)
+
+    def clear(self) -> None:
+        self._cache.clear()
+
+    def _prune_cache(self, now_ms: int) -> None:
+        self._cache = [
+            entry for entry in self._cache
+            if 0 <= (now_ms - entry["ts_ms"]) <= self.cache_ttl_ms
+        ]
+
+    def _lookup_cache(self, bbox: list[int], appearance, now_ms: int):
+        """Trả về ``dict`` (đã xác minh là xe), ``False`` (đã từ chối), hoặc ``None`` (chưa có cache)."""
+        for entry in self._cache:
+            if _box_iou(bbox, entry["bbox"]) < SURFACE_CACHE_MIN_IOU:
+                continue
+            cached_app = entry["appearance"]
+            if appearance is not None and cached_app is not None:
+                if _appearance_distance(appearance, cached_app) > SURFACE_CACHE_MAX_APP_DIST:
+                    continue
+            if entry["result"] is None:
+                return False
+            if entry["hits"] >= SURFACE_POS_CACHE_MAX_HITS:
+                return None
+            entry["hits"] += 1
+            cached = dict(entry["result"])
+            cached["bbox_xyxy"] = list(bbox)
+            cached["point"] = [(bbox[0] + bbox[2]) // 2, bbox[3]]
+            return cached
+        return None
+
+    def _store_cache(self, bbox: list[int], appearance, now_ms: int, result: dict | None) -> None:
+        self._cache = [
+            entry for entry in self._cache
+            if _box_iou(bbox, entry["bbox"]) < SURFACE_CACHE_MIN_IOU
+        ]
+        if len(self._cache) >= 32:
+            self._cache.pop(0)
+        self._cache.append({
+            "bbox": list(bbox),
+            "appearance": appearance,
+            "ts_ms": now_ms,
+            "result": dict(result) if result is not None else None,
+            "hits": 0,
+        })
+
+    @staticmethod
+    def _build_views(frame, bbox: list[int]) -> list[np.ndarray]:
+        fh, fw = frame.shape[:2]
+        x1, y1, x2, y2 = bbox
+        bw, bh = max(1, x2 - x1), max(1, y2 - y1)
+        pad = max(20, int(0.42 * max(bw, bh)))
+        cx1, cy1 = max(0, x1 - pad), max(0, y1 - pad)
+        cx2, cy2 = min(fw, x2 + pad), min(fh, y2 + pad)
+        crop = frame[cy1:cy2, cx1:cx2]
+        if crop.size == 0 or crop.shape[0] < 8 or crop.shape[1] < 8:
+            return []
+        ratio = max(bw / bh, bh / bw)
+        if ratio < 1.35:
+            return [
+                crop,
+                cv2.rotate(crop, cv2.ROTATE_90_CLOCKWISE),
+                cv2.rotate(crop, cv2.ROTATE_180),
+                cv2.rotate(crop, cv2.ROTATE_90_COUNTERCLOCKWISE),
+            ]
+        if bh > bw:
+            return [
+                cv2.rotate(crop, cv2.ROTATE_90_COUNTERCLOCKWISE),
+                cv2.rotate(crop, cv2.ROTATE_90_CLOCKWISE),
+            ]
+        return [crop, cv2.rotate(crop, cv2.ROTATE_180)]
+
+    @staticmethod
+    def _score_view(result, view_shape: tuple[int, int]) -> tuple[str | None, float, float]:
+        boxes = getattr(result, "boxes", None)
+        if not boxes:
+            return None, 0.0, 0.0
+        ch, cw = view_shape
+        view_area = max(1.0, float(cw * ch))
+        names = getattr(result, "names", None) or _DEFAULT_VEHICLE_NAMES
+        best_veh_name: str | None = None
+        best_veh_conf = 0.0
+        best_non_veh_conf = 0.0
+        for box in boxes:
+            bx1, by1, bx2, by2 = box.xyxy[0].tolist()
+            bw = max(0.0, float(bx2) - float(bx1))
+            bh = max(0.0, float(by2) - float(by1))
+            if (bw * bh) / view_area < 0.06:
+                continue
+            bcx = (float(bx1) + float(bx2)) / 2.0
+            bcy = (float(by1) + float(by2)) / 2.0
+            if not (0.20 * cw <= bcx <= 0.80 * cw and 0.20 * ch <= bcy <= 0.80 * ch):
+                continue
+            cls_id = int(box.cls.item())
+            conf = float(box.conf.item())
+            if cls_id in VEHICLE_CLASSES:
+                if conf > best_veh_conf:
+                    best_veh_conf = conf
+                    best_veh_name = names.get(cls_id, _DEFAULT_VEHICLE_NAMES.get(cls_id, "car"))
+            elif conf > best_non_veh_conf:
+                best_non_veh_conf = conf
+        return best_veh_name, best_veh_conf, best_non_veh_conf
+
+    def _run_predict(self, model, device, model_backend: str, views: list[np.ndarray]):
+        use_imgsz = 640 if model_backend == "onnx" else self.imgsz
+        if model_backend == "onnx":
+            outputs = []
+            for view in views:
+                res = model.predict(
+                    view, conf=self.predict_conf, imgsz=use_imgsz,
+                    agnostic_nms=False, device=device, verbose=False,
+                )
+                outputs.append(res[0] if res else None)
+            return outputs
+        try:
+            return model.predict(
+                views, conf=self.predict_conf, imgsz=use_imgsz,
+                agnostic_nms=False, device=device, verbose=False,
+            )
+        except (TypeError, AttributeError):
+            outputs = []
+            for view in views:
+                res = model.predict(
+                    view, conf=self.predict_conf, imgsz=use_imgsz,
+                    agnostic_nms=False, device=device, verbose=False,
+                )
+                outputs.append(res[0] if res else None)
+            return outputs
+
+    def verify(
+        self,
+        model,
+        device,
+        model_backend: str,
+        frame,
+        candidate_boxes: list[list[int]],
+        now_ms: int,
+        lock=None,
+        stop_event=None,
+    ) -> list[dict]:
+        """Trả về danh sách detection đã được YOLO xác minh là lớp xe thật."""
+        if frame is None or not candidate_boxes or model is None or not callable(getattr(model, "predict", None)):
+            return []
+        self._prune_cache(now_ms)
+
+        verified: list[dict] = []
+        uncached: list[tuple[list[int], dict | None, list[np.ndarray]]] = []
+        for sbox in candidate_boxes[: self.max_candidates]:
+            appearance = self._app_extractor._extract_appearance(frame, sbox)
+            cached = self._lookup_cache(sbox, appearance, now_ms)
+            if cached is False:
+                continue
+            if isinstance(cached, dict):
+                verified.append(cached)
+                continue
+            views = self._build_views(frame, sbox)
+            if views:
+                uncached.append((sbox, appearance, views))
+
+        if not uncached:
+            return verified
+
+        flat_views: list[np.ndarray] = []
+        view_owner: list[tuple[int, tuple[int, int]]] = []
+        for idx, (_, _, views) in enumerate(uncached):
+            for view in views:
+                flat_views.append(view)
+                view_owner.append((idx, (view.shape[0], view.shape[1])))
+
+        if stop_event is not None and stop_event.is_set():
+            return verified
+        if lock is not None:
+            with lock:
+                if stop_event is not None and stop_event.is_set():
+                    return verified
+                results = self._run_predict(model, device, model_backend, flat_views)
+        else:
+            results = self._run_predict(model, device, model_backend, flat_views)
+
+        scores: dict[int, list[tuple[str | None, float, float]]] = {}
+        for (owner_idx, vshape), res in zip(view_owner, results or ()):
+            if res is None:
+                continue
+            scores.setdefault(owner_idx, []).append(self._score_view(res, vshape))
+
+        for idx, (sbox, appearance, _) in enumerate(uncached):
+            best_veh_name: str | None = None
+            best_veh_conf = 0.0
+            best_non_veh_conf = 0.0
+            for vname, vconf, nvconf in scores.get(idx, ()):
+                if vconf > best_veh_conf:
+                    best_veh_conf = vconf
+                    best_veh_name = vname
+                if nvconf > best_non_veh_conf:
+                    best_non_veh_conf = nvconf
+
+            dominated_by_non_vehicle = (
+                best_non_veh_conf >= self.reject_non_vehicle_conf
+                and best_non_veh_conf >= self.reject_non_vehicle_ratio * best_veh_conf
+            )
+            if best_veh_name is not None and best_veh_conf >= self.min_conf and not dominated_by_non_vehicle:
+                det = {
+                    "raw_id": None,
+                    "vehicle_type": best_veh_name,
+                    "class_confidence": best_veh_conf,
+                    "bbox_xyxy": list(sbox),
+                    "point": [(sbox[0] + sbox[2]) // 2, sbox[3]],
+                    "detector": "surface",
+                }
+                self._store_cache(sbox, appearance, now_ms, det)
+                verified.append(det)
+            else:
+                self._store_cache(sbox, appearance, now_ms, None)
+        return verified

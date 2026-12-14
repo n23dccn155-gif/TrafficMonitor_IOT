@@ -661,9 +661,9 @@ def test_live_direct_predict_displays_frame1_id_without_early_rule_trigger(tmp_p
 
 
 @pytest.mark.django_db(transaction=True)
-def test_live_accepts_tabletop_proxy_classes_and_low_conf_car_inside_roi():
-    """Live với ROI đã vẽ: chấp nhận cell phone/suitcase nhỏ gọn trong đường làm 'car' và car conf=0.15;
-    từ chối proxy khổng lồ hoặc ngoài vùng đường."""
+def test_live_rejects_non_vehicle_proxy_classes_and_accepts_real_vehicle_inside_roi():
+    """Live với ROI đã vẽ: từ chối lớp không phải xe (cell phone/suitcase...) và vật ngoài đường;
+    chỉ nhận lớp xe thật (car/motorcycle/bus/truck) hợp lệ nằm trong ROI."""
     class FakeVal:
         def __init__(self, v):
             self.v = v
@@ -674,18 +674,18 @@ def test_live_accepts_tabletop_proxy_classes_and_low_conf_car_inside_roi():
         def tolist(self):
             return self.v
 
-    class FakeProxyModel:
+    class FakeMixedModel:
         def predict(self, yolo_frame, *args, **kwargs):
             h, w = yolo_frame.shape[:2]
             boxes = [
-                # 1) cell phone (67) cỡ xe mô hình, nằm gọn trong làn L -> ánh xạ thành car ID:1
-                SimpleNamespace(id=None, xyxy=[FakeVal([60, 160, 105, 205])], cls=FakeVal(67), conf=FakeVal(0.35)),
-                # 2) car (2) conf=0.15 (>= LIVE_NEW_TRACK_CONF=0.13) trong làn L -> gán ID:2
+                # 1) cell phone (67) cỡ xe mô hình trong đường -> phải TỪ CHỐI (không gán nhầm thành car)
+                SimpleNamespace(id=None, xyxy=[FakeVal([60, 160, 105, 205])], cls=FakeVal(67), conf=FakeVal(0.85)),
+                # 2) car (2) conf=0.15 (>= LIVE_NEW_TRACK_CONF=0.15) trong làn L -> chấp nhận và gán ID:1
                 SimpleNamespace(id=None, xyxy=[FakeVal([140, 220, 185, 265])], cls=FakeVal(2), conf=FakeVal(0.15)),
-                # 3) cell phone quá lớn (> 10% ROI) -> từ chối
-                SimpleNamespace(id=None, xyxy=[FakeVal([0, 0, int(w * 0.5), int(h * 0.5)])], cls=FakeVal(67), conf=FakeVal(0.80)),
-                # 4) cell phone nằm ngoài vùng chữ L (góc trên-phải của ROI trống: x in [350..420], y in [30..75]) -> từ chối
-                SimpleNamespace(id=None, xyxy=[FakeVal([350, 30, 420, 75])], cls=FakeVal(67), conf=FakeVal(0.60)),
+                # 3) car quá lớn (> 25% ROI) -> từ chối
+                SimpleNamespace(id=None, xyxy=[FakeVal([0, 0, int(w * 0.6), int(h * 0.6)])], cls=FakeVal(2), conf=FakeVal(0.80)),
+                # 4) car nằm ngoài vùng chữ L (góc trên-phải của ROI trống) -> từ chối
+                SimpleNamespace(id=None, xyxy=[FakeVal([350, 30, 420, 75])], cls=FakeVal(2), conf=FakeVal(0.60)),
             ]
             return [SimpleNamespace(boxes=boxes, names={2: "car", 67: "cell phone"})]
 
@@ -711,7 +711,7 @@ def test_live_accepts_tabletop_proxy_classes_and_low_conf_car_inside_roi():
     manager.stop()
     prev = (manager._model, manager._model_error, manager._model_backend, manager._model_ready.is_set())
     try:
-        manager._model = (FakeProxyModel(), "cpu")
+        manager._model = (FakeMixedModel(), "cpu")
         manager._model_error = ""
         manager._model_backend = "onnx"
         manager._model_ready.set()
@@ -726,9 +726,83 @@ def test_live_accepts_tabletop_proxy_classes_and_low_conf_car_inside_roi():
                 time.sleep(0.03)
             assert st and st["frame"]
             tracks = st["frame"]["tracks"]
-            assert len(tracks) == 2
-            assert all(t["vehicle_type"] == "car" for t in tracks)
-            assert [t["track_id"] for t in tracks] == [1, 2]
+            assert len(tracks) == 1
+            assert tracks[0]["vehicle_type"] == "car"
+            assert tracks[0]["track_id"] == 1
+            assert st["frame"]["detection_stats"]["rejected_boxes"] >= 3
+    finally:
+        manager.stop()
+        camera.stop()
+        manager._model, manager._model_error, manager._model_backend = prev[0], prev[1], prev[2]
+        if not prev[3]:
+            manager._model_ready.clear()
+
+
+@pytest.mark.django_db(transaction=True)
+def test_live_surface_proposals_require_yolo_vehicle_verification():
+    """Vật thể lạ trên đường trắng (không được YOLO xác minh là lớp xe thật) không bao giờ bị gán thành 'car'."""
+    class FakeVal:
+        def __init__(self, v):
+            self.v = v
+
+        def item(self):
+            return self.v
+
+        def tolist(self):
+            return self.v
+
+    class RejectSurfaceModel:
+        def predict(self, inp, *args, **kwargs):
+            # Trả về rỗng ở cả Stage 1 lẫn Stage 2 crop verifier (vật lạ không phải xe).
+            if isinstance(inp, list):
+                return [SimpleNamespace(boxes=[], names={2: "car"}) for _ in inp]
+            return [SimpleNamespace(boxes=[], names={2: "car"})]
+
+    scene = SceneConfigRecord.objects.create(
+        scene_id="scene_surface_reject", source_id="live", version=1,
+        data_json={
+            "scene_id": "scene_surface_reject", "source_id": "live",
+            "reference_size": [640, 480],
+            "roads": {"A": {
+                "name": "A", "signal_group": "A", "center_boundary": [],
+                "direction_regions": [{
+                    "id": "A1", "name": "A1",
+                    "polygon": [[80, 40], [560, 40], [560, 440], [80, 440]],
+                    "allowed_direction": [0, 1],
+                }],
+                "stop_lines": [],
+            }},
+        },
+    )
+    white_road_with_object = np.full((480, 640, 3), 215, dtype=np.uint8)
+    white_road_with_object[180:240, 260:340] = (40, 40, 45)  # vật tối lạ nằm giữa đường trắng
+
+    camera = DroidCamManager.get_instance()
+    manager = LiveProcessingManager.get_instance()
+    camera.connect("mock://droidcam")
+    manager.stop()
+    prev = (manager._model, manager._model_error, manager._model_backend, manager._model_ready.is_set())
+    try:
+        manager._model = (RejectSurfaceModel(), "cpu")
+        manager._model_error = ""
+        manager._model_backend = "pytorch"
+        manager._model_ready.set()
+        with patch.object(manager, "prepare"):
+            manager.start(scene, {"mode": "manual", "phase": "A_GREEN"})
+            deadline = time.monotonic() + 3
+            st = None
+            frame_count = 0
+            while time.monotonic() < deadline and frame_count < 3:
+                with camera._lock:
+                    camera.latest_frame = white_road_with_object.copy()
+                    camera.latest_timestamp_ms = int(time.time() * 1000)
+                st = manager.get_status()
+                if st["status"] == "RUNNING" and st["frame"] and st["frame"]["detection_stats"]["rejected_boxes"] >= 1:
+                    frame_count += 1
+                time.sleep(0.03)
+            assert st and st["frame"]
+            assert st["frame"]["tracks"] == []
+            assert st["frame"]["detection_stats"]["surface_detections"] == 0
             assert st["frame"]["detection_stats"]["rejected_boxes"] >= 1
     finally:
         manager.stop()
