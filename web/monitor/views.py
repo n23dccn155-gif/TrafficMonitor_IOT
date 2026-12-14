@@ -3,6 +3,7 @@ Implements the contract defined in docs/WEB_API_CONTRACT.md.
 """
 from __future__ import annotations
 
+import base64
 import hashlib
 import json
 import ntpath
@@ -13,6 +14,7 @@ import time
 from pathlib import Path
 
 import cv2
+import numpy as np
 
 from django.conf import settings
 from django.db import IntegrityError, transaction
@@ -37,6 +39,7 @@ from .services.live_signal_timer import MANUAL_PHASES
 from .services.evidence_service import create_violation_evidence
 from .services.job_service import JobManager
 from .services.live_processing_service import LiveProcessingManager
+from .services.road_auto_detect_service import detect_tabletop_roads_from_corners
 from .services.track_service import find_run_output_dir, get_windowed_tracks, list_tracking_runs
 from .services.video_service import (
     extract_snapshot_jpeg,
@@ -385,6 +388,85 @@ def signal_timelines_api(request):
         qs = qs.filter(video_id=video_id)
     timelines = [t.to_dict() for t in qs.order_by("-created_at")]
     return JsonResponse({"timelines": timelines})
+
+
+@csrf_exempt
+def scene_auto_detect_api(request):
+    """Auto-detect all 8 road conventions from 4 outer tabletop corners (color-agnostic)."""
+    if request.method != "POST":
+        return JsonResponse({"error": "POST required"}, status=405)
+    error = _require_local_control(request, require_json=True)
+    if error:
+        return error
+    data, error = _parse_json_object(request)
+    if error:
+        return error
+
+    corners = data.get("corners")
+    if not isinstance(corners, list) or len(corners) != 4:
+        return JsonResponse({"error": "Cần truyền đúng 4 điểm góc sa bàn."}, status=400)
+
+    image_data_url = data.get("image_data_url")
+    frame = None
+    if isinstance(image_data_url, str) and image_data_url.strip():
+        raw_url = image_data_url.strip()
+        if len(raw_url) > 7_000_000:
+            return JsonResponse({"error": "Ảnh gửi lên vượt quá giới hạn 5MB."}, status=400)
+        if not raw_url.startswith("data:image/") or ";base64," not in raw_url:
+            return JsonResponse({"error": "Định dạng image_data_url không hợp lệ."}, status=400)
+        try:
+            b64_part = raw_url.split(";base64,", 1)[1]
+            img_bytes = base64.b64decode(b64_part, validate=True)
+            arr = np.frombuffer(img_bytes, dtype=np.uint8)
+            frame = cv2.imdecode(arr, cv2.IMREAD_COLOR)
+        except Exception:
+            return JsonResponse({"error": "Không giải mã được ảnh snapshot từ trình duyệt."}, status=400)
+    else:
+        source_id = str(data.get("source_id") or "").strip()
+        if not source_id:
+            return JsonResponse({"error": "Cần có image_data_url hoặc source_id để lấy khung hình."}, status=400)
+        at_ms, err_ms = _parse_int(data.get("at_ms"), 0, min_value=0)
+        if err_ms:
+            return err_ms
+        try:
+            jpeg_bytes = extract_snapshot_jpeg(source_id, at_ms=at_ms)
+        except PermissionError as exc:
+            return JsonResponse({"error": str(exc)}, status=403)
+        except Http404 as exc:
+            return JsonResponse({"error": str(exc)}, status=404)
+        except ValueError as exc:
+            return JsonResponse({"error": str(exc)}, status=400)
+        arr = np.frombuffer(jpeg_bytes, dtype=np.uint8)
+        frame = cv2.imdecode(arr, cv2.IMREAD_COLOR)
+
+    if frame is None or getattr(frame, "size", 0) == 0:
+        return JsonResponse({"error": "Không đọc được khung hình ảnh để tự nhận diện đường."}, status=400)
+
+    fh, fw = frame.shape[:2]
+    scaled_corners = corners
+    ref_size = data.get("reference_size")
+    if (
+        isinstance(ref_size, list)
+        and len(ref_size) == 2
+        and isinstance(ref_size[0], (int, float))
+        and isinstance(ref_size[1], (int, float))
+        and ref_size[0] > 0
+        and ref_size[1] > 0
+        and (int(round(ref_size[0])) != fw or int(round(ref_size[1])) != fh)
+    ):
+        sx = fw / float(ref_size[0])
+        sy = fh / float(ref_size[1])
+        try:
+            scaled_corners = [[float(pt[0]) * sx, float(pt[1]) * sy] for pt in corners]
+        except (TypeError, ValueError, IndexError):
+            return JsonResponse({"error": "Tọa độ 4 góc không hợp lệ."}, status=400)
+
+    try:
+        result = detect_tabletop_roads_from_corners(frame, scaled_corners)
+    except ValueError as exc:
+        return JsonResponse({"error": str(exc)}, status=400)
+
+    return JsonResponse(result)
 
 
 @csrf_exempt

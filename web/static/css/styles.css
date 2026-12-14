@@ -398,6 +398,24 @@ button {
   color: var(--color-primary);
 }
 
+.auto-detect-btn {
+  padding: 5px 10px;
+  font-size: 0.75rem;
+  color: #7c3aed;
+  border-color: #c4b5fd;
+  background: #f5f3ff;
+  font-weight: 700;
+}
+.auto-detect-btn:hover {
+  background: #ede9fe;
+  border-color: #a78bfa;
+}
+.auto-detect-btn.active {
+  background: #7c3aed;
+  border-color: #6d28d9;
+  color: #ffffff;
+}
+
 .tool-btn {
   background: #ffffff;
   border: 1px solid var(--border-color);

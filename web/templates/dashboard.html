@@ -124,6 +124,7 @@
             <button type="button" class="btn-outline" style="padding:5px 10px; font-size:0.75rem;" onclick="editor.clearCurrentToolPart()">🗑 Xóa riêng</button>
             <button type="button" class="btn-danger" style="padding:5px 8px; font-size:0.75rem;" onclick="editor.clearAll()">Xóa hết</button>
             <button type="button" class="btn-outline" style="padding:5px 10px; font-size:0.75rem; color:#2563eb; border-color:#93c5fd; font-weight:600;" onclick="editor.refreshSnapshot()" title="Chụp lại khung hình mới nhất từ camera hoặc video">📸 Chụp lại ảnh</button>
+            <button type="button" id="autoDetectSceneBtn" class="btn-outline auto-detect-btn" onclick="editor.startAutoDetectMode()" title="Click 4 góc ngoài sa bàn để tự động nhận diện Đường A/B, Tim đường và 4 vạch Stop (không phụ thuộc màu)">✨ Tự vẽ từ 4 góc</button>
             <button type="button" class="btn-outline" style="padding:5px 10px; font-size:0.75rem;" onclick="app.loadSamplePreset()" title="Nạp quy ước đường đã lưu gần nhất">📂 Nạp quy ước</button>
           </div>
 
@@ -192,7 +193,7 @@
             </svg>
             ĐÈN GIAO THÔNG (ĐƯỜNG A & B)
           </span>
-          <span id="currentPhaseBadge" class="violation-badge badge-green" style="font-size:0.7rem;">A_GREEN</span>
+          <span id="currentPhaseBadge" class="violation-badge badge-green" style="display:none; font-size:0.7rem;" hidden>A_GREEN</span>
         </div>
 
         <div style="display:flex; align-items:center; gap:6px; flex-wrap:wrap; margin:8px 0; font-size:0.74rem;">
