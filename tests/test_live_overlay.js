@@ -113,4 +113,33 @@ const visualPrediction = player._leadBbox(
 );
 assert.ok(visualPrediction[0] > 140 && visualPrediction[2] > 180, "visual_tracked prediction should lead with full lag");
 
+// Scene overlay toggle: hiding scene lines must skip Road A/B, center line, stop lines, and intersection,
+// while still drawing vehicle boxes and ID labels normally; showing restores all scene strokes immediately.
+player.setScene({
+  reference_size: [1280, 960],
+  intersection_polygon: [[400, 300], [800, 300], [800, 600], [400, 600]],
+  roads: {
+    A: {
+      center_boundary: [[600, 0], [600, 960]],
+      stop_lines: [{ id: "stop_A1", line: [[400, 300], [600, 300]] }],
+      direction_regions: [{ id: "A1", polygon: [[400, 0], [600, 0], [600, 960], [400, 960]] }],
+    },
+  },
+});
+player.setLiveFrame({
+  frame_index: 10, segment_id: "seg0", processing_size: [320, 240],
+  tracks: [{ track_id: 7, vehicle_type: "car", observation_kind: "detection", bbox_xyxy: [32, 24, 64, 48] }],
+});
+const strokesBeforeHide = strokes.length;
+const boxesBeforeHide = boxes.length;
+const labelsBeforeHide = labels.length;
+player.setShowSceneOverlay(false);
+assert.equal(strokes.length, strokesBeforeHide, "hidden scene overlay must not draw road/center/stop/intersection strokes");
+assert.equal(boxes.length, boxesBeforeHide + 1, "vehicle bbox must still draw when scene overlay is hidden");
+assert.ok(labels.slice(labelsBeforeHide).some((label) => label.includes("ID:7 car")));
+
+const strokesBeforeShow = strokes.length;
+player.setShowSceneOverlay(true);
+assert.equal(strokes.length, strokesBeforeShow + 4, "showing scene overlay must restore road, intersection, center, and stop strokes");
+
 console.log("live overlay mapping, opacity and detection boxes OK");

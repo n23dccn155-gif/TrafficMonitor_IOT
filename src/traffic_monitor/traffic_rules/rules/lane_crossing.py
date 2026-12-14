@@ -6,7 +6,10 @@ from __future__ import annotations
 import math
 from typing import Optional
 
-from ..geometry import bbox_center, bbox_iou, point_in_polygon, point_to_segment_distance, scale_bbox, scale_point
+from ..geometry import (
+    bbox_center, bbox_iou, point_in_polygon, point_to_segment_distance,
+    scale_bbox, scale_point, segment_intersection_fraction,
+)
 from ..schemas import SceneConfig, SignalTimeline, TrackFrame, TrackObservation, ViolationEvent
 from .base import BaseRule, RuleState
 
@@ -23,6 +26,9 @@ class LaneEncroachmentRule(BaseRule):
         min_center_displacement_px: float = 0.0,
         max_stationary_iou: Optional[float] = None,
         max_step_px: Optional[float] = None,
+        use_bbox_center: bool = False,
+        instant_crossing_buffer_px: Optional[float] = None,
+        accept_visual_tracked: bool = False,
         rearm_cooldown_ms: Optional[int] = None,
     ):
         super().__init__("lane_encroachment", rule_run_id, rearm_cooldown_ms=rearm_cooldown_ms)
@@ -34,6 +40,20 @@ class LaneEncroachmentRule(BaseRule):
         self.min_center_displacement_px = float(min_center_displacement_px)
         self.max_stationary_iou = max_stationary_iou
         self.max_step_px = max_step_px
+        self.use_bbox_center = bool(use_bbox_center)
+        self.instant_crossing_buffer_px = instant_crossing_buffer_px
+        self.accept_visual_tracked = bool(accept_visual_tracked)
+
+    def _is_evaluable(self, observation: TrackObservation) -> bool:
+        if observation.observation_kind == "detection":
+            return True
+        return bool(self.accept_visual_tracked and observation.visual_tracked and not observation.static_locked)
+
+    def _eval_point(self, pt, bbox):
+        if self.use_bbox_center and bbox and len(bbox) >= 4:
+            cx, cy = bbox_center(bbox)
+            return [round(cx), round(cy)]
+        return pt
 
     @staticmethod
     def _match_region(pt, bbox, scene: SceneConfig, center_fallback: bool):
@@ -58,10 +78,11 @@ class LaneEncroachmentRule(BaseRule):
     ) -> Optional[ViolationEvent]:
         key = (frame.segment_id, observation.track_id)
         if self.is_locked(frame.segment_id, observation.track_id):
-            if self.rearm_cooldown_ms is None or observation.observation_kind != "detection":
+            if self.rearm_cooldown_ms is None or not self._is_evaluable(observation):
                 return None
-            pt = scale_point(observation.ground_point_xy, frame.processing_size, scene.reference_size)
+            raw_pt = scale_point(observation.ground_point_xy, frame.processing_size, scene.reference_size)
             bbox = scale_bbox(observation.bbox_xyxy, frame.processing_size, scene.reference_size)
+            pt = self._eval_point(raw_pt, bbox)
             hist = self._track_history.get(key)
             if scene.intersection_polygon and point_in_polygon(pt, scene.intersection_polygon):
                 compliant = True
@@ -75,11 +96,12 @@ class LaneEncroachmentRule(BaseRule):
                 self._track_history.pop(key, None)
             return None
 
-        if observation.observation_kind != "detection":
+        if not self._is_evaluable(observation):
             return None
 
-        pt = scale_point(observation.ground_point_xy, frame.processing_size, scene.reference_size)
+        raw_pt = scale_point(observation.ground_point_xy, frame.processing_size, scene.reference_size)
         bbox = scale_bbox(observation.bbox_xyxy, frame.processing_size, scene.reference_size)
+        pt = self._eval_point(raw_pt, bbox)
 
         # Ignore if vehicle is in the intersection zone
         if scene.intersection_polygon and point_in_polygon(pt, scene.intersection_polygon):
@@ -124,6 +146,7 @@ class LaneEncroachmentRule(BaseRule):
             }
             return None
 
+        prev_eval_pt = hist.get("prev_pt")
         hist["last_frame_index"] = frame.frame_index
         hist["last_ms"] = frame.video_timestamp_ms
         hist["prev_pt"] = pt
@@ -161,7 +184,18 @@ class LaneEncroachmentRule(BaseRule):
                 hist["first_violation_ms"] = frame.video_timestamp_ms
                 hist["first_bbox"] = bbox
 
-            if hist["consecutive_violation_count"] >= self.min_consecutive_frames:
+            crossed_boundary = bool(
+                prev_eval_pt is not None
+                and any(
+                    segment_intersection_fraction(prev_eval_pt, pt, road.center_boundary[i], road.center_boundary[i + 1]) is not None
+                    for i in range(len(road.center_boundary) - 1)
+                )
+            )
+            fast_confirmed = (
+                self.instant_crossing_buffer_px is not None
+                and (crossed_boundary or dist_to_boundary >= self.instant_crossing_buffer_px)
+            )
+            if hist["consecutive_violation_count"] >= self.min_consecutive_frames or fast_confirmed:
                 occurrence = self.lock_track(
                     frame.segment_id, observation.track_id, at_ms=frame.video_timestamp_ms
                 )

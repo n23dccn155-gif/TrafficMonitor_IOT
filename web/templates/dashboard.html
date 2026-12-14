@@ -156,6 +156,16 @@
           </div>
 
           <div style="display:flex; align-items:center; gap:0.5rem;">
+            <button
+              id="toggleSceneOverlayBtn"
+              type="button"
+              class="btn-outline overlay-toggle-btn is-visible"
+              aria-pressed="true"
+              onclick="app.toggleSceneOverlay()"
+              title="Ẩn/hiện Đường A, Đường B, Tim đường, Vạch Stop và Ngã tư (không ảnh hưởng nhận diện xe và bắt vi phạm)"
+            >
+              👁 Ẩn đường A/B, Tim, Stop
+            </button>
             <span id="trackingControl" style="display:inline-flex; align-items:center; gap:0.5rem;">
               <label style="font-size:0.75rem; color:var(--text-muted);">Hiển thị Box xe:</label>
               <select id="trackingRunSelect" style="font-size:0.75rem; padding:3px 6px;" onchange="app.onTrackingRunChange(this.value)">

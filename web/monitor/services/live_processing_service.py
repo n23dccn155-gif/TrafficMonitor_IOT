@@ -15,7 +15,7 @@ from django.db import close_old_connections
 
 from src.traffic_monitor.model_assets import ensure_official_weights
 from src.traffic_monitor.traffic_rules.engine import RuleEngine
-from src.traffic_monitor.traffic_rules.geometry import scale_bbox
+from src.traffic_monitor.traffic_rules.geometry import bbox_iou, scale_bbox
 from src.traffic_monitor.traffic_rules.schemas import SceneConfig, SignalTimeline, TrackFrame
 
 from ..models import RuleRunRecord, SceneConfigRecord, ViolationEventRecord
@@ -25,9 +25,10 @@ from .evidence_service import render_violation_evidence_from_frame
 from .live_signal_timer import LiveSignalTimer, parse_signal_config
 from .input_optimizer import (
     LIVE_DETECT_CLASSES, LIVE_NEW_TRACK_CONF, LIVE_SMOOTH_ALPHA, MAX_CPU_IMGSZ,
-    TABLETOP_PROXY_CLASSES, VEHICLE_CLASSES, TabletopRoadDetector, TrackFilter,
-    adaptive_imgsz, box_in_roi, box_to_frame, is_usable_tabletop_proxy_box,
-    roi_rect, scene_polygons, yolo_input_size,
+    TABLETOP_PROXY_CLASSES, VEHICLE_CLASSES, ReferenceCarScale, TabletopRoadDetector,
+    TrackFilter, adaptive_imgsz, box_in_roi, box_to_frame, is_car_like_crop,
+    is_non_vehicle_veto_box, is_usable_tabletop_proxy_box, roi_rect, scene_polygons,
+    yolo_input_size,
 )
 
 TRACKER_CONFIG = str(Path(__file__).with_name("bytetrack_live.yaml"))
@@ -302,33 +303,42 @@ class LiveProcessingManager:
                 timeline,
                 rule_run_id=run_id,
                 wrong_way_min_frames=2,
-                wrong_way_min_displacement_px=22.0,
+                wrong_way_min_displacement_px=16.0,
                 wrong_way_angle_threshold_deg=115.0,
                 wrong_way_max_gap_ms=2000,
                 wrong_way_forward_jitter_px=4.0,
                 wrong_way_max_history_points=60,
                 wrong_way_center_fallback=True,
-                wrong_way_region_hysteresis_px=6.0,
-                wrong_way_min_center_displacement_px=18.0,
-                wrong_way_max_stationary_iou=0.72,
+                wrong_way_region_hysteresis_px=2.0,
+                wrong_way_min_center_displacement_px=14.0,
+                wrong_way_max_stationary_iou=0.82,
                 wrong_way_max_step_px=260.0,
+                wrong_way_instant_displacement_px=18.0,
+                wrong_way_instant_angle_threshold_deg=125.0,
+                wrong_way_preserve_transition_anchor=True,
+                wrong_way_use_bbox_center=True,
+                wrong_way_accept_visual_tracked=True,
                 lane_min_frames=2,
-                lane_buffer_distance_px=8.0,
+                lane_buffer_distance_px=5.0,
                 lane_max_gap_ms=2000,
                 lane_center_fallback=True,
-                lane_min_center_displacement_px=18.0,
-                lane_max_stationary_iou=0.72,
+                lane_min_center_displacement_px=12.0,
+                lane_max_stationary_iou=0.84,
                 lane_max_step_px=260.0,
+                lane_use_bbox_center=True,
+                lane_instant_crossing_buffer_px=5.0,
+                lane_accept_visual_tracked=True,
                 red_light_max_gap_ms=2200,
                 red_light_min_penetration_px=8.0,
                 red_light_allow_opposite_lane_entry=True,
                 red_light_stop_line_margin_px=18.0,
-                red_light_min_center_displacement_px=16.0,
-                red_light_max_stationary_iou=0.75,
+                red_light_min_center_displacement_px=14.0,
+                red_light_max_stationary_iou=0.82,
                 red_light_max_step_px=260.0,
                 red_light_require_same_road_destination=True,
+                red_light_accept_visual_tracked=True,
                 max_frame_gap=2,
-                rearm_cooldown_ms=8000,
+                rearm_cooldown_ms=3000,
             )
             run_record = RuleRunRecord.objects.create(rule_run_id=run_id, scene_config=scene_record)
             track_filter = TrackFilter(
@@ -336,6 +346,7 @@ class LiveProcessingManager:
                 new_track_conf=LIVE_NEW_TRACK_CONF,
             )
             road_detector = TabletopRoadDetector()
+            car_scale = ReferenceCarScale()
             roi_cache = {}  # kích thước frame -> (polygons, rect); camera có thể đổi độ phân giải khi nối lại
             last_roi_size = None
             start_ms = self._start_monotonic_ms
@@ -356,6 +367,7 @@ class LiveProcessingManager:
                 if last_camera_timestamp and camera_timestamp - last_camera_timestamp > 3000:
                     # A reconnect starts a fresh local-ID space and rule segment.
                     track_filter.clear()
+                    car_scale.clear()
                     model_reset = False
                     segment_index += 1
                 last_camera_timestamp = camera_timestamp
@@ -390,6 +402,7 @@ class LiveProcessingManager:
                 rejected_box_count = 0
                 unconfirmed_count = 0
                 surface_detection_count = 0
+                veto_box_count = 0
                 inference_ms = 0
                 model_backend = ""
                 if self._model_ready.is_set():
@@ -424,10 +437,17 @@ class LiveProcessingManager:
                             if stop_event.is_set():
                                 break
                             if use_direct:
-                                result = model.predict(
-                                    yolo_frame, classes=detect_classes, conf=DETECT_CONF,
-                                    imgsz=imgsz, agnostic_nms=True, device=device, verbose=False,
-                                )[0]
+                                if roi_polygons:
+                                    # Đọc đủ 80 class COCO (~0 ms phụ trội) để veto tay/chai/cốc/sách/điện thoại thật.
+                                    result = model.predict(
+                                        yolo_frame, conf=DETECT_CONF, imgsz=imgsz,
+                                        agnostic_nms=False, device=device, verbose=False,
+                                    )[0]
+                                else:
+                                    result = model.predict(
+                                        yolo_frame, classes=detect_classes, conf=DETECT_CONF,
+                                        imgsz=imgsz, agnostic_nms=True, device=device, verbose=False,
+                                    )[0]
                             else:
                                 if not model_reset:
                                     for tracker in getattr(getattr(model, "predictor", None), "trackers", []):
@@ -444,44 +464,100 @@ class LiveProcessingManager:
                             0 if use_direct
                             else (raw_box_count if boxes is not None and boxes.id is None else 0)
                         )
-                        frame_detections = []
+                        bright_road = bool(roi_polygons) and road_detector.is_bright_road(source_frame, roi_polygons)
+                        vehicle_raw = []
+                        proxy_raw = []
+                        non_vehicle_raw = []
                         if boxes is not None:
                             for box in boxes:
                                 yolo_box = [int(round(v)) for v in box.xyxy[0].tolist()]
                                 cls_id = int(box.cls.item())
                                 conf = float(box.conf.item())
-                                if cls_id in TABLETOP_PROXY_CLASSES:
-                                    if not roi_polygons or not is_usable_tabletop_proxy_box(
-                                        yolo_box, yolo_width, yolo_height, conf
-                                    ):
-                                        rejected_box_count += 1
-                                        continue
-                                    vehicle_type = "car"
-                                else:
-                                    if not is_usable_vehicle_box(yolo_box, yolo_width, yolo_height):
-                                        rejected_box_count += 1
-                                        continue
-                                    vehicle_type = result.names[cls_id]
-                                mapped_box = box_to_frame(yolo_box, yolo_size, roi)
-                                x1, y1, x2, y2 = mapped_box
-                                point = [(x1 + x2) // 2, y2]
-                                if not box_in_roi(mapped_box, roi_polygons):
-                                    # Đáy, tâm và các điểm 1/4 thân xe đều nằm ngoài mọi vùng đường/nút giao.
-                                    rejected_box_count += 1
-                                    continue
                                 raw_id = None if (use_direct or box.id is None) else int(box.id.item())
+                                if cls_id in VEHICLE_CLASSES:
+                                    vehicle_raw.append((yolo_box, cls_id, conf, raw_id))
+                                elif cls_id in TABLETOP_PROXY_CLASSES:
+                                    proxy_raw.append((yolo_box, cls_id, conf, raw_id))
+                                else:
+                                    non_vehicle_raw.append((yolo_box, cls_id, conf, raw_id))
+
+                        # Bước A: Xe thật (car/motorcycle/bus/truck) ưu tiên cao nhất + khử trùng lặp nội bộ.
+                        frame_detections = []
+                        vehicle_raw.sort(key=lambda item: item[2], reverse=True)
+                        for yolo_box, cls_id, conf, raw_id in vehicle_raw:
+                            if not is_usable_vehicle_box(yolo_box, yolo_width, yolo_height):
+                                rejected_box_count += 1
+                                continue
+                            mapped_box = box_to_frame(yolo_box, yolo_size, roi)
+                            if not box_in_roi(mapped_box, roi_polygons):
+                                rejected_box_count += 1
+                                continue
+                            if any(bbox_iou(mapped_box, d["bbox_xyxy"]) >= 0.50 for d in frame_detections):
+                                continue
+                            if conf >= 0.35:
+                                car_scale.observe(mapped_box, width, height)
+                            x1, y1, x2, y2 = mapped_box
+                            frame_detections.append({
+                                "raw_id": raw_id,
+                                "vehicle_type": result.names[cls_id],
+                                "class_confidence": conf,
+                                "bbox_xyxy": mapped_box,
+                                "point": [(x1 + x2) // 2, y2],
+                            })
+
+                        # Bước B: Proxy (cell phone/mouse/remote/suitcase) siết kích thước + cấu trúc lõi xe;
+                        # nếu là điện thoại/chuột/remote thật (bị từ chối) -> đẩy vào veto_boxes.
+                        veto_boxes: list[list[int]] = []
+                        accepted_vehicles = list(frame_detections)
+                        proxy_raw.sort(key=lambda item: item[2], reverse=True)
+                        for yolo_box, cls_id, conf, raw_id in proxy_raw:
+                            mapped_box = box_to_frame(yolo_box, yolo_size, roi)
+                            if not roi_polygons or not box_in_roi(mapped_box, roi_polygons):
+                                rejected_box_count += 1
+                                continue
+                            usable = is_usable_tabletop_proxy_box(yolo_box, yolo_width, yolo_height, conf)
+                            if usable and bright_road:
+                                usable = is_car_like_crop(source_frame, mapped_box) and car_scale.matches(mapped_box, width, height)
+                            overlaps_veh = next(
+                                (d for d in accepted_vehicles if bbox_iou(mapped_box, d["bbox_xyxy"]) >= 0.35),
+                                None,
+                            )
+                            if usable:
+                                if overlaps_veh is not None:
+                                    # Đã có box xe thật tại cùng vị trí: nâng conf nếu proxy mạnh hơn để không rớt track mới.
+                                    overlaps_veh["class_confidence"] = max(overlaps_veh["class_confidence"], conf)
+                                    continue
+                                if any(bbox_iou(mapped_box, d["bbox_xyxy"]) >= 0.45 for d in frame_detections):
+                                    continue
+                                x1, y1, x2, y2 = mapped_box
                                 frame_detections.append({
                                     "raw_id": raw_id,
-                                    "vehicle_type": vehicle_type,
+                                    "vehicle_type": "car",
                                     "class_confidence": conf,
                                     "bbox_xyxy": mapped_box,
-                                    "point": point,
+                                    "point": [(x1 + x2) // 2, y2],
                                 })
+                            else:
+                                rejected_box_count += 1
+                                if conf >= 0.22 and not any(bbox_iou(mapped_box, d["bbox_xyxy"]) >= 0.30 for d in accepted_vehicles):
+                                    veto_boxes.append(mapped_box)
+
+                        # Bước C: Negative Class Veto cho 72 lớp phi-phương-tiện (tay/người, chai, cốc, sách, kéo...).
+                        for yolo_box, cls_id, conf, _ in non_vehicle_raw:
+                            mapped_box = box_to_frame(yolo_box, yolo_size, roi)
+                            if not is_non_vehicle_veto_box(cls_id, conf, mapped_box, width, height):
+                                continue
+                            if any(bbox_iou(mapped_box, d["bbox_xyxy"]) >= 0.30 for d in accepted_vehicles):
+                                continue
+                            veto_boxes.append(mapped_box)
+                        veto_box_count = len(veto_boxes)
+
                         if roi_polygons:
                             surface_boxes = road_detector.detect(
                                 source_frame,
                                 roi_polygons,
-                                exclude_boxes=[d["bbox_xyxy"] for d in frame_detections],
+                                exclude_boxes=[d["bbox_xyxy"] for d in frame_detections] + veto_boxes,
+                                reference_scale=car_scale.reference(),
                             )
                             surface_detection_count = len(surface_boxes)
                             for sbox in surface_boxes:
@@ -553,6 +629,7 @@ class LiveProcessingManager:
                         "raw_boxes": raw_box_count,
                         "without_track_id": without_track_id,
                         "rejected_boxes": rejected_box_count,
+                        "veto_boxes": veto_box_count,
                         "unconfirmed_tracks": unconfirmed_count,
                         "surface_detections": surface_detection_count,
                         "motion_tracks": 0,

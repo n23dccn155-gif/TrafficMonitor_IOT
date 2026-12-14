@@ -30,6 +30,11 @@ class WrongWayRule(BaseRule):
         min_center_displacement_px: float = 0.0,
         max_stationary_iou: Optional[float] = None,
         max_step_px: Optional[float] = None,
+        instant_displacement_px: Optional[float] = None,
+        instant_angle_threshold_deg: float = 125.0,
+        preserve_transition_anchor: bool = False,
+        use_bbox_center: bool = False,
+        accept_visual_tracked: bool = False,
         rearm_cooldown_ms: Optional[int] = None,
     ):
         super().__init__("wrong_way", rule_run_id, rearm_cooldown_ms=rearm_cooldown_ms)
@@ -45,6 +50,34 @@ class WrongWayRule(BaseRule):
         self.min_center_displacement_px = float(min_center_displacement_px)
         self.max_stationary_iou = max_stationary_iou
         self.max_step_px = max_step_px
+        self.instant_displacement_px = instant_displacement_px
+        self.instant_angle_threshold_deg = float(instant_angle_threshold_deg)
+        self.preserve_transition_anchor = bool(preserve_transition_anchor)
+        self.use_bbox_center = bool(use_bbox_center)
+        self.accept_visual_tracked = bool(accept_visual_tracked)
+        self._last_seen_point: dict = {}
+
+    def reset(self) -> None:
+        super().reset()
+        self._last_seen_point.clear()
+
+    def prune(self, current_frame_index: int, current_ms: int, max_idle_frames: int = 600, max_idle_ms: int = 60_000) -> int:
+        removed = super().prune(current_frame_index, current_ms, max_idle_frames=max_idle_frames, max_idle_ms=max_idle_ms)
+        stale = [k for k, info in self._last_seen_point.items() if current_ms - info[2] > max_idle_ms]
+        for k in stale:
+            self._last_seen_point.pop(k, None)
+        return removed
+
+    def _is_evaluable(self, observation: TrackObservation) -> bool:
+        if observation.observation_kind == "detection":
+            return True
+        return bool(self.accept_visual_tracked and observation.visual_tracked and not observation.static_locked)
+
+    def _eval_point(self, pt, bbox):
+        if self.use_bbox_center and bbox and len(bbox) >= 4:
+            cx, cy = bbox_center(bbox)
+            return [round(cx), round(cy)]
+        return pt
 
     @staticmethod
     def _find_region(pt, bbox, scene: SceneConfig, center_fallback: bool):
@@ -84,10 +117,12 @@ class WrongWayRule(BaseRule):
     ) -> Optional[ViolationEvent]:
         key = (frame.segment_id, observation.track_id)
         if self.is_locked(frame.segment_id, observation.track_id):
-            if self.rearm_cooldown_ms is None or observation.observation_kind != "detection":
+            if self.rearm_cooldown_ms is None or not self._is_evaluable(observation):
                 return None
-            pt = scale_point(observation.ground_point_xy, frame.processing_size, scene.reference_size)
+            raw_pt = scale_point(observation.ground_point_xy, frame.processing_size, scene.reference_size)
             bbox = scale_bbox(observation.bbox_xyxy, frame.processing_size, scene.reference_size)
+            pt = self._eval_point(raw_pt, bbox)
+            self._last_seen_point[key] = (pt, bbox, frame.video_timestamp_ms)
             hist = self._track_history.get(key)
             if scene.intersection_polygon and point_in_polygon(pt, scene.intersection_polygon):
                 compliant = True
@@ -117,13 +152,16 @@ class WrongWayRule(BaseRule):
                 self._track_history.pop(key, None)
             return None
 
-        # Only use confirmed detections for reliable violation proof
-        if observation.observation_kind != "detection":
+        # Only use real detections (or moving visual_tracked frames when enabled)
+        if not self._is_evaluable(observation):
             return None
 
         # Scale ground point and bbox to scene reference size
-        pt = scale_point(observation.ground_point_xy, frame.processing_size, scene.reference_size)
+        raw_pt = scale_point(observation.ground_point_xy, frame.processing_size, scene.reference_size)
         bbox = scale_bbox(observation.bbox_xyxy, frame.processing_size, scene.reference_size)
+        pt = self._eval_point(raw_pt, bbox)
+        prev_seen = self._last_seen_point.get(key)
+        self._last_seen_point[key] = (pt, bbox, frame.video_timestamp_ms)
 
         # Ignore if vehicle is currently inside the central intersection area
         if scene.intersection_polygon and point_in_polygon(pt, scene.intersection_polygon):
@@ -157,7 +195,8 @@ class WrongWayRule(BaseRule):
                         # A missing detection gap beyond max_frame_gap breaks a consecutive confirmation sequence.
                         self._track_history.pop(key, None)
 
-        # Maintain track history
+        # Maintain track history (preserving transition anchor from intersection/adjacent lane when enabled)
+        is_new_hist = key not in self._track_history
         hist = self._track_history.setdefault(
             key,
             {
@@ -170,6 +209,13 @@ class WrongWayRule(BaseRule):
                 "last_ms": frame.video_timestamp_ms,
             },
         )
+        if is_new_hist and self.preserve_transition_anchor and prev_seen is not None:
+            p_pt, p_bbox, p_ms = prev_seen
+            dt_prev = frame.video_timestamp_ms - p_ms
+            step_prev = math.hypot(pt[0] - p_pt[0], pt[1] - p_pt[1])
+            max_gap = self.max_gap_ms if self.max_gap_ms is not None else 2000
+            if 0 <= dt_prev <= max_gap and (self.max_step_px is None or step_prev <= self.max_step_px):
+                hist["points"].append((p_pt[0], p_pt[1], p_ms, p_bbox))
         hist["last_frame_index"] = frame.frame_index
         hist["last_ms"] = frame.video_timestamp_ms
         hist["points"].append((pt[0], pt[1], frame.video_timestamp_ms, bbox))
@@ -232,7 +278,13 @@ class WrongWayRule(BaseRule):
                 hist["first_violation_ms"] = frame.video_timestamp_ms
                 hist["first_bbox"] = bbox
 
-            if hist["consecutive_violation_count"] >= self.min_consecutive_frames:
+            fast_confirmed = (
+                self.instant_displacement_px is not None
+                and dist >= self.instant_displacement_px
+                and angle >= self.instant_angle_threshold_deg
+                and step_proj <= -4.0
+            )
+            if hist["consecutive_violation_count"] >= self.min_consecutive_frames or fast_confirmed:
                 # Trigger confirmed violation once and lock!
                 hist["locked_last_pt"] = pt
                 occurrence = self.lock_track(

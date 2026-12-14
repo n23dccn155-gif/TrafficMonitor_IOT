@@ -35,6 +35,7 @@ class Application {
 
   async init() {
     this.setupComponents();
+    this._restoreSceneOverlayPreference();
 
     // Recorded footage has no synchronized signal data; show only its playback time.
     if (this.player.video) {
@@ -162,8 +163,42 @@ class Application {
         }
       }
 
+      this._syncSceneOverlayButton();
       this.eventsManager.reset();
     }
+  }
+
+  _restoreSceneOverlayPreference() {
+    let visible = true;
+    try {
+      const saved = window.localStorage?.getItem("tm_show_scene_overlay");
+      if (saved === "0" || saved === "false") visible = false;
+    } catch (_err) {
+      // Ignore storage errors in private/restricted browser contexts.
+    }
+    this.player?.setShowSceneOverlay(visible);
+    this._syncSceneOverlayButton();
+  }
+
+  toggleSceneOverlay() {
+    if (!this.player) return;
+    const next = !this.player.showSceneOverlay;
+    this.player.setShowSceneOverlay(next);
+    try {
+      window.localStorage?.setItem("tm_show_scene_overlay", next ? "1" : "0");
+    } catch (_err) {
+      // Ignore storage errors in private/restricted browser contexts.
+    }
+    this._syncSceneOverlayButton();
+  }
+
+  _syncSceneOverlayButton() {
+    const btn = document.getElementById("toggleSceneOverlayBtn");
+    if (!btn) return;
+    const visible = this.player ? Boolean(this.player.showSceneOverlay) : true;
+    btn.textContent = visible ? "👁 Ẩn đường A/B, Tim, Stop" : "👁 Hiện đường A/B, Tim, Stop";
+    btn.setAttribute("aria-pressed", visible ? "true" : "false");
+    btn.classList.toggle("is-visible", visible);
   }
 
   _setMonitoringBadge(text, variant = "blue") {

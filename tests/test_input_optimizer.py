@@ -2,8 +2,9 @@ import cv2
 import numpy as np
 
 from monitor.services.input_optimizer import (
-    FORGET_AFTER_FRAMES, LIVE_NEW_TRACK_CONF, STITCH_MAX_GAP_MS, TabletopRoadDetector,
-    TrackFilter, adaptive_imgsz, box_in_roi, box_to_frame, is_usable_tabletop_proxy_box,
+    FORGET_AFTER_FRAMES, LIVE_NEW_TRACK_CONF, STITCH_MAX_GAP_MS, ReferenceCarScale,
+    TabletopRoadDetector, TrackFilter, adaptive_imgsz, box_in_roi, box_to_frame,
+    is_car_like_crop, is_non_vehicle_veto_box, is_usable_tabletop_proxy_box,
     point_in_roi, roi_rect, scene_polygons, yolo_input_size,
 )
 from src.traffic_monitor.traffic_rules.schemas import SceneConfig
@@ -495,8 +496,16 @@ def test_expanded_gate_stitches_fast_accelerating_car_from_rest():
 
 
 def _make_textured_car(w: int, h: int, body_bgr, accent_bgr=(40, 200, 230)):
+    """Vẽ xe mô hình thu nhỏ có thân, kính chắn gió, mui xe, đường gân và đèn giống cấu trúc thực."""
     patch = np.full((h, w, 3), body_bgr, dtype=np.uint8)
-    patch[max(2, h // 5):max(4, 4 * h // 5), max(2, w // 5):max(4, 4 * w // 5)] = accent_bgr
+    # Kính lái tối + nóc xe + kính hậu
+    cv2.rectangle(patch, (max(2, w // 6), max(2, h // 6)), (max(4, 5 * w // 6), max(4, 5 * h // 6)), (30, 35, 40), 2)
+    patch[max(2, h // 4):max(4, 3 * h // 4), max(2, w // 4):max(4, 3 * w // 4)] = accent_bgr
+    # Đường gân capo/mui & chi tiết cửa sổ tạo mật độ cạnh giống xe thật
+    for row in range(max(3, h // 5), max(4, 4 * h // 5), 6):
+        cv2.line(patch, (max(2, w // 6), row), (max(4, 5 * w // 6), row), (20, 25, 30), 1)
+    for col in range(max(3, w // 5), max(4, 4 * w // 5), 8):
+        cv2.line(patch, (col, max(2, h // 6)), (col, max(4, 5 * h // 6)), (240, 240, 240), 1)
     patch[max(1, h // 3):max(3, 2 * h // 3), max(2, 2 * w // 3):max(4, w - 3)] = (25, 25, 220)
     return patch
 
@@ -634,3 +643,63 @@ def test_tabletop_road_detector_finds_low_contrast_car_and_skips_dark_or_yolo_co
     fx1, fy1, fx2, fy2 = found[0]
     assert 595 <= fx1 <= 625 and 680 <= fx2 <= 710
     assert 195 <= fy1 <= 215 and 245 <= fy2 <= 265
+
+
+def test_is_car_like_crop_accepts_detailed_car_and_rejects_flat_phone_eraser_hand():
+    """Lõi 70% chấp nhận xe có cấu trúc chi tiết và loại bỏ điện thoại đen phẳng, cục tẩy và bàn tay."""
+    road = np.full((300, 400, 3), 215, dtype=np.uint8)
+    # 1) Xe mô hình chi tiết
+    road[40:90, 40:125] = _make_textured_car(85, 50, (175, 178, 182), (90, 95, 105))
+    assert is_car_like_crop(road, [38, 38, 127, 92]) is True
+
+    # 2) Điện thoại đen màn hình phẳng (dù có viền giấy trắng bao quanh) -> bị loại
+    road[120:175, 40:145] = (25, 25, 28)
+    assert is_car_like_crop(road, [36, 116, 149, 179]) is False
+
+    # 3) Cục tẩy / nắp hộp phẳng -> bị loại
+    road[40:85, 200:275] = (170, 170, 175)
+    assert is_car_like_crop(road, [198, 38, 277, 87]) is False
+
+    # 4) Bàn tay màu da -> bị loại bởi bộ lọc da + độ mịn
+    road[130:185, 200:290] = (135, 165, 205)
+    assert is_car_like_crop(road, [198, 128, 292, 187]) is False
+
+
+def test_is_non_vehicle_veto_box_catches_hand_bottle_book_and_ignores_low_conf_noise():
+    """Veto chặn tay/người lớn, chai/cốc/sách đủ tin cậy, nhưng không chặn nhầm xe nhỏ bị đoán nhầm conf thấp."""
+    # Bàn tay lớn (person conf=0.30, area ~ 3%) -> veto
+    assert is_non_vehicle_veto_box(0, 0.30, [384, 507, 662, 606], 1280, 720) is True
+    # Xe nhỏ chạy dọc bị YOLO đoán nhầm person conf=0.24, area=0.0023 -> không veto
+    assert is_non_vehicle_veto_box(0, 0.24, [435, 107, 469, 169], 1280, 720) is False
+    # Chai nước / cốc / sách đủ tin cậy (>= 0.28) -> veto
+    assert is_non_vehicle_veto_box(39, 0.45, [300, 200, 360, 290], 1280, 720) is True
+    assert is_non_vehicle_veto_box(73, 0.32, [200, 100, 350, 240], 1280, 720) is True
+    # Bìa xanh bị nhận nhầm book conf=0.15 (< 0.28) -> không veto
+    assert is_non_vehicle_veto_box(73, 0.15, [160, 85, 415, 220], 1280, 720) is False
+    # Xe thật & lớp proxy không nằm trong negative veto này
+    assert is_non_vehicle_veto_box(2, 0.90, [200, 200, 300, 260], 1280, 720) is False
+    assert is_non_vehicle_veto_box(67, 0.65, [200, 200, 300, 260], 1280, 720) is False
+
+
+def test_tabletop_road_detector_respects_veto_boxes_and_reference_car_scale():
+    """Vùng bị veto bị che sạch; vật thể sai kích cỡ so với ReferenceCarScale bị loại; xe bạc đúng cỡ vẫn bắt gọn."""
+    detector = TabletopRoadDetector()
+    scale = ReferenceCarScale()
+    # Hiệu chuẩn kích thước chuẩn ~85x48 px trên 800x480
+    for _ in range(4):
+        scale.observe([200, 200, 285, 248], 800, 480)
+    ref = scale.reference()
+    assert ref is not None
+
+    rois = [[[250, 40], [450, 40], [450, 440], [250, 440]], [[60, 180], [740, 180], [740, 300], [60, 300]]]
+    road = np.full((480, 800, 3), 215, dtype=np.uint8)
+    # 1) Xe bạc đúng cỡ ở [600, 205, 685, 253] -> phải bắt được
+    road[205:253, 600:685] = _make_textured_car(85, 48, (175, 178, 182), (80, 90, 100))
+    # 2) Vật in chi tiết bị YOLO veto ở [100, 205, 185, 253] -> bị che bởi exclude_boxes
+    road[205:253, 100:185] = _make_textured_car(85, 48, (60, 80, 190), (220, 220, 220))
+    # 3) Vật in chi tiết quá lớn (160x90 ~ 3.5x xe) ở [270, 320, 430, 410] -> bị loại bởi reference_scale
+    road[320:410, 270:430] = _make_textured_car(160, 90, (70, 70, 90), (200, 180, 160))
+
+    found = detector.detect(road, rois, exclude_boxes=[[100, 205, 185, 253]], reference_scale=ref)
+    assert len(found) == 1
+    assert 585 <= found[0][0] <= 615 and 670 <= found[0][2] <= 700

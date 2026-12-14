@@ -736,3 +736,142 @@ def test_live_accepts_tabletop_proxy_classes_and_low_conf_car_inside_roi():
         manager._model, manager._model_error, manager._model_backend = prev[0], prev[1], prev[2]
         if not prev[3]:
             manager._model_ready.clear()
+
+
+@pytest.mark.django_db(transaction=True)
+def test_live_vetoes_non_vehicle_objects_and_flat_phone_while_keeping_real_cars():
+    """Live đường trắng: giữ 2 xe thật (1 YOLO car + 1 xe bạc từ surface), chặn sạch chai nước, bàn tay và điện thoại phẳng."""
+    import cv2
+    import numpy as np
+
+    class FakeVal:
+        def __init__(self, v):
+            self.v = v
+
+        def item(self):
+            return self.v
+
+        def tolist(self):
+            return self.v
+
+    # Tạo frame sa bàn giấy trắng 800x480
+    bright_frame = np.full((480, 800, 3), 215, dtype=np.uint8)
+    # Vẽ hàm tạo xe mô hình chi tiết
+    def draw_car(img, x1, y1, x2, y2, body_bgr, accent_bgr):
+        w, h = x2 - x1, y2 - y1
+        patch = np.full((h, w, 3), body_bgr, dtype=np.uint8)
+        cv2.rectangle(patch, (max(2, w // 6), max(2, h // 6)), (max(4, 5 * w // 6), max(4, 5 * h // 6)), (30, 35, 40), 2)
+        patch[max(2, h // 4):max(4, 3 * h // 4), max(2, w // 4):max(4, 3 * w // 4)] = accent_bgr
+        for row in range(max(3, h // 5), max(4, 4 * h // 5), 6):
+            cv2.line(patch, (max(2, w // 6), row), (max(4, 5 * w // 6), row), (20, 25, 30), 1)
+        for col in range(max(3, w // 5), max(4, 4 * w // 5), 8):
+            cv2.line(patch, (col, max(2, h // 6)), (col, max(4, 5 * h // 6)), (240, 240, 240), 1)
+        img[y1:y2, x1:x2] = patch
+
+    # 1) Xe thật YOLO bắt: [300, 90, 365, 160]
+    draw_car(bright_frame, 300, 90, 365, 160, (30, 30, 35), (85, 95, 110))
+    # 2) Xe trắng-bạc YOLO bỏ sót (surface phải bắt): [600, 210, 685, 258]
+    draw_car(bright_frame, 600, 210, 685, 258, (175, 178, 182), (80, 90, 100))
+    # 3) Chai nước (YOLO báo bottle 0.60, dù vẽ chi tiết bên trong vẫn phải bị veto): [100, 205, 185, 258]
+    draw_car(bright_frame, 100, 205, 185, 258, (50, 130, 210), (235, 235, 235))
+    # 4) Bàn tay (YOLO báo person 0.40 + màu da): [300, 330, 410, 415]
+    bright_frame[330:415, 300:410] = (135, 165, 205)
+    # 5) Điện thoại thật đen phẳng (YOLO báo cell phone 0.70): [440, 205, 535, 260]
+    bright_frame[205:260, 440:535] = (25, 25, 28)
+
+    # ROI bao toàn bộ [60..740, 40..440] + margin 8% -> gần như full frame; tính toạ độ theo roi_rect thực tế
+    scene = SceneConfigRecord.objects.create(
+        scene_id="scene_veto_test", source_id="live", version=1,
+        data_json={
+            "scene_id": "scene_veto_test", "source_id": "live",
+            "reference_size": [800, 480],
+            "roads": {
+                "A": {
+                    "name": "A", "signal_group": "A", "center_boundary": [],
+                    "direction_regions": [{
+                        "id": "A1", "name": "A1",
+                        "polygon": [[250, 40], [450, 40], [450, 440], [250, 440]],
+                        "allowed_direction": [0, 1],
+                    }],
+                    "stop_lines": [],
+                },
+                "B": {
+                    "name": "B", "signal_group": "B", "center_boundary": [],
+                    "direction_regions": [{
+                        "id": "B1", "name": "B1",
+                        "polygon": [[60, 180], [740, 180], [740, 300], [60, 300]],
+                        "allowed_direction": [1, 0],
+                    }],
+                    "stop_lines": [],
+                },
+            },
+        },
+    )
+
+    from monitor.services.input_optimizer import roi_rect, scene_polygons, yolo_input_size
+    from src.traffic_monitor.traffic_rules.schemas import SceneConfig
+
+    polys = scene_polygons(SceneConfig.from_dict(scene.to_dict()), [800, 480])
+    rx1, ry1, rx2, ry2 = roi_rect(polys, [800, 480])
+    yw, yh = yolo_input_size(rx2 - rx1, ry2 - ry1)
+
+    def to_yolo(box):
+        sx, sy = yw / (rx2 - rx1), yh / (ry2 - ry1)
+        return [(box[0] - rx1) * sx, (box[1] - ry1) * sy, (box[2] - rx1) * sx, (box[3] - ry1) * sy]
+
+    class FakeVetoModel:
+        def predict(self, yolo_frame, *args, **kwargs):
+            boxes = [
+                SimpleNamespace(id=None, xyxy=[FakeVal(to_yolo([300, 90, 365, 160]))], cls=FakeVal(2), conf=FakeVal(0.75)),
+                SimpleNamespace(id=None, xyxy=[FakeVal(to_yolo([100, 205, 185, 258]))], cls=FakeVal(39), conf=FakeVal(0.60)),
+                SimpleNamespace(id=None, xyxy=[FakeVal(to_yolo([300, 330, 410, 415]))], cls=FakeVal(0), conf=FakeVal(0.40)),
+                SimpleNamespace(id=None, xyxy=[FakeVal(to_yolo([440, 205, 535, 260]))], cls=FakeVal(67), conf=FakeVal(0.70)),
+            ]
+            return [SimpleNamespace(boxes=boxes, names={0: "person", 2: "car", 39: "bottle", 67: "cell phone"})]
+
+    class FakeBrightCamera:
+        def __init__(self, frame):
+            self._lock = threading.Lock()
+            self.latest_frame = frame
+            self.latest_timestamp_ms = int(time.time() * 1000)
+
+        def get_status(self):
+            return {"connected": True}
+
+        def tick(self):
+            with self._lock:
+                self.latest_timestamp_ms = int(time.time() * 1000)
+
+    fake_cam = FakeBrightCamera(bright_frame)
+    manager = LiveProcessingManager.get_instance()
+    manager.stop()
+    prev = (manager._model, manager._model_error, manager._model_backend, manager._model_ready.is_set())
+    try:
+        manager._model = (FakeVetoModel(), "cpu")
+        manager._model_error = ""
+        manager._model_backend = "onnx"
+        manager._model_ready.set()
+        with patch.object(manager, "prepare"), patch.object(DroidCamManager, "get_instance", return_value=fake_cam):
+            manager.start(scene, {"mode": "manual", "phase": "A_GREEN"})
+            deadline = time.monotonic() + 3
+            st = None
+            while time.monotonic() < deadline:
+                fake_cam.tick()
+                time.sleep(0.03)
+                st = manager.get_status()
+                if st["status"] == "RUNNING" and st["frame"] and st["frame"]["frame_index"] >= 3:
+                    break
+            assert st and st["frame"]
+            tracks = st["frame"]["tracks"]
+            stats = st["frame"]["detection_stats"]
+            # Đúng 2 xe thật (1 car YOLO + 1 xe bạc surface), 3 vật lạ đều bị chặn sạch!
+            assert len(tracks) == 2
+            assert stats["veto_boxes"] >= 3
+            assert stats["surface_detections"] == 1
+            xs = sorted((t["bbox_xyxy"][0] + t["bbox_xyxy"][2]) // 2 for t in tracks)
+            assert 300 <= xs[0] <= 370 and 600 <= xs[1] <= 690
+    finally:
+        manager.stop()
+        manager._model, manager._model_error, manager._model_backend = prev[0], prev[1], prev[2]
+        if not prev[3]:
+            manager._model_ready.clear()

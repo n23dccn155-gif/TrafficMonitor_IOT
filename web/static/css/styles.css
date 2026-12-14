@@ -388,6 +388,16 @@ button {
   border-color: #cbd5e1;
 }
 
+.overlay-toggle-btn {
+  font-size: 0.75rem;
+  padding: 4px 10px;
+}
+.overlay-toggle-btn.is-visible {
+  background: #eff6ff;
+  border-color: #93c5fd;
+  color: var(--color-primary);
+}
+
 .tool-btn {
   background: #ffffff;
   border: 1px solid var(--border-color);

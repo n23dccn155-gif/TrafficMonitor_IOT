@@ -952,3 +952,122 @@ def test_live_stationary_and_teleport_guards_prevent_false_violations(sample_sce
             TrackObservation(track_id=104, vehicle_type="car", bbox_xyxy=[x - 18, 120, x + 18, 160], ground_point_xy=[x, 160]),
         ])))
     assert any(e.rule_type == "lane_encroachment" for e in lane_events)
+
+
+def test_live_instant_wrong_way_and_lane_crossing_fire_in_one_frame(sample_scene):
+    """Live instant mode: Ngược Chiều và Lấn Vạch (cả Đường B nằm ngang 2 chiều) nổ ngay trong 1 frame;
+    visual_tracked đang chạy được chấm, còn static_locked / coasting thuần / xe đứng yên rung 14px -> 0 lỗi."""
+    # Xây dựng scene có cả Đường A (dọc) và Đường B (ngang với tim đường y=500)
+    cross_scene = SceneConfig.from_dict({
+        "scene_id": "cross_instant", "version": 1, "source_id": "live", "reference_size": [1000, 1000],
+        "intersection_polygon": [[400, 400], [600, 400], [600, 600], [400, 600]],
+        "roads": {
+            "A": {
+                "name": "Đường A", "signal_group": "A",
+                "center_boundary": [[500, 0], [500, 1000]],
+                "direction_regions": [
+                    {"id": "A1", "name": "A1", "polygon": [[350, 0], [500, 0], [500, 1000], [350, 1000]], "allowed_direction": [0, 1]},
+                    {"id": "A2", "name": "A2", "polygon": [[500, 0], [650, 0], [650, 1000], [500, 1000]], "allowed_direction": [0, -1]},
+                ],
+                "stop_lines": [{"id": "stop_A1", "direction_region_id": "A1", "line": [[350, 400], [500, 400]]}],
+            },
+            "B": {
+                "name": "Đường B", "signal_group": "B",
+                "center_boundary": [[0, 500], [1000, 500]],
+                "direction_regions": [
+                    {"id": "B2", "name": "B2 (Trên)", "polygon": [[0, 350], [1000, 350], [1000, 500], [0, 500]], "allowed_direction": [-1, 0]},
+                    {"id": "B1", "name": "B1 (Dưới)", "polygon": [[0, 500], [1000, 500], [1000, 650], [0, 650]], "allowed_direction": [1, 0]},
+                ],
+                "stop_lines": [],
+            },
+        },
+    })
+    timeline = SignalTimeline(
+        timeline_id="tl_inst", version=1, video_id="live", mode="live",
+        changes=[SignalChange(at_video_ms=0, phase="B_GREEN", seq=1)],
+    )
+    engine = RuleEngine(
+        scene=cross_scene, timeline=timeline, rule_run_id="live_instant",
+        wrong_way_min_frames=2, wrong_way_min_displacement_px=16.0, wrong_way_angle_threshold_deg=115.0,
+        wrong_way_max_gap_ms=2000, wrong_way_forward_jitter_px=4.0, wrong_way_max_history_points=60,
+        wrong_way_center_fallback=True, wrong_way_region_hysteresis_px=2.0,
+        wrong_way_min_center_displacement_px=14.0, wrong_way_max_stationary_iou=0.82, wrong_way_max_step_px=260.0,
+        wrong_way_instant_displacement_px=18.0, wrong_way_instant_angle_threshold_deg=125.0,
+        wrong_way_preserve_transition_anchor=True, wrong_way_use_bbox_center=True, wrong_way_accept_visual_tracked=True,
+        lane_min_frames=2, lane_buffer_distance_px=5.0, lane_max_gap_ms=2000, lane_center_fallback=True,
+        lane_min_center_displacement_px=12.0, lane_max_stationary_iou=0.84, lane_max_step_px=260.0,
+        lane_use_bbox_center=True, lane_instant_crossing_buffer_px=5.0, lane_accept_visual_tracked=True,
+        red_light_max_gap_ms=2200, red_light_min_penetration_px=8.0, red_light_allow_opposite_lane_entry=True,
+        red_light_stop_line_margin_px=18.0, red_light_min_center_displacement_px=14.0,
+        red_light_max_stationary_iou=0.82, red_light_max_step_px=260.0,
+        red_light_require_same_road_destination=True, red_light_accept_visual_tracked=True,
+        max_frame_gap=2, rearm_cooldown_ms=3000,
+    )
+
+    # 1) Xe vừa rời ngã tư (center y=410 trong intersection) đi ngược lên A1 (center y=385 -> bước -25px) -> NỔ NGAY TRONG 1 FRAME!
+    ev0 = engine.process_frame(TrackFrame("CAM_01", 0, 0, [1000, 1000], [
+        TrackObservation(track_id=1, vehicle_type="car", bbox_xyxy=[400, 380, 450, 440], ground_point_xy=[425, 440]),
+    ]))
+    assert ev0 == []
+    ev1 = engine.process_frame(TrackFrame("CAM_01", 1, 120, [1000, 1000], [
+        TrackObservation(track_id=1, vehicle_type="car", bbox_xyxy=[400, 355, 450, 415], ground_point_xy=[425, 415]),
+    ]))
+    assert [e.rule_type for e in ev1] == ["wrong_way"]
+
+    # 2) Lấn vạch Đường B (ngang, tim y=500): xe ở làn trên B2 (box cao 60px, đáy y2=512 đã thò sang B1 nhưng TÂM cy=482 ở B2!)
+    # Bước sau tâm xe cắt qua y=500 xuống cy=508 (+26px) -> NỔ NGAY TRONG 1 FRAME!
+    assert engine.process_frame(TrackFrame("CAM_01", 2, 200, [1000, 1000], [
+        TrackObservation(track_id=2, vehicle_type="car", bbox_xyxy=[150, 452, 240, 512], ground_point_xy=[195, 512]),
+    ])) == []
+    ev_down = engine.process_frame(TrackFrame("CAM_01", 3, 320, [1000, 1000], [
+        TrackObservation(track_id=2, vehicle_type="car", bbox_xyxy=[145, 478, 235, 538], ground_point_xy=[190, 538]),
+    ]))
+    assert [e.rule_type for e in ev_down] == ["lane_encroachment"]
+
+    # 3) Lấn vạch Đường B chiều ngược lại (từ làn dưới B1 lên làn trên B2): trước đây trễ 50px vì đáy y2, nay nổ ngay trong 1 frame!
+    assert engine.process_frame(TrackFrame("CAM_01", 4, 400, [1000, 1000], [
+        TrackObservation(track_id=3, vehicle_type="car", bbox_xyxy=[150, 490, 240, 550], ground_point_xy=[195, 550]),
+    ])) == []
+    ev_up = engine.process_frame(TrackFrame("CAM_01", 5, 520, [1000, 1000], [
+        TrackObservation(track_id=3, vehicle_type="car", bbox_xyxy=[155, 462, 245, 522], ground_point_xy=[200, 522]),
+    ]))
+    assert [e.rule_type for e in ev_up] == ["lane_encroachment"]
+
+    # 4) Xe chạy nhanh bị blur (prediction + visual_tracked=True + static_locked=False) -> vẫn nổ ngược chiều tức khắc!
+    assert engine.process_frame(TrackFrame("CAM_01", 6, 600, [1000, 1000], [
+        TrackObservation(track_id=4, vehicle_type="car", bbox_xyxy=[400, 260, 450, 320], ground_point_xy=[425, 320]),
+    ])) == []
+    ev_vis = engine.process_frame(TrackFrame("CAM_01", 7, 720, [1000, 1000], [
+        TrackObservation(
+            track_id=4, vehicle_type="car", bbox_xyxy=[400, 235, 450, 295], ground_point_xy=[425, 295],
+            observation_kind="prediction", visual_tracked=True, static_locked=False,
+        ),
+    ]))
+    assert [e.rule_type for e in ev_vis] == ["wrong_way"]
+
+    # 5) static_locked=True hoặc coasting thuần (visual_tracked=False) -> tuyệt đối 0 vi phạm
+    assert engine.process_frame(TrackFrame("CAM_01", 8, 800, [1000, 1000], [
+        TrackObservation(track_id=5, vehicle_type="car", bbox_xyxy=[400, 260, 450, 320], ground_point_xy=[425, 320]),
+    ])) == []
+    assert engine.process_frame(TrackFrame("CAM_01", 9, 920, [1000, 1000], [
+        TrackObservation(
+            track_id=5, vehicle_type="car", bbox_xyxy=[400, 220, 450, 280], ground_point_xy=[425, 280],
+            observation_kind="prediction", visual_tracked=True, static_locked=True,
+        ),
+    ])) == []
+    assert engine.process_frame(TrackFrame("CAM_01", 10, 1040, [1000, 1000], [
+        TrackObservation(
+            track_id=5, vehicle_type="car", bbox_xyxy=[400, 220, 450, 280], ground_point_xy=[425, 280],
+            observation_kind="prediction", visual_tracked=False, static_locked=False,
+        ),
+    ])) == []
+
+    # 6) Xe đỗ yên sát tim đường & vạch dừng, cạnh đáy rung 14px (IoU ~ 0.90, tâm nhích <= 7px) -> tuyệt đối 0 vi phạm
+    for idx, (bx, pt) in enumerate((
+        ([395, 250, 455, 390], [425, 390]),
+        ([395, 252, 455, 404], [425, 404]),
+        ([396, 249, 456, 389], [426, 389]),
+    )):
+        assert engine.process_frame(TrackFrame("CAM_01", 20 + idx, 1500 + idx * 100, [1000, 1000], [
+            TrackObservation(track_id=6, vehicle_type="car", bbox_xyxy=bx, ground_point_xy=pt),
+        ])) == []

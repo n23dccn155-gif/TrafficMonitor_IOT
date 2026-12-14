@@ -32,6 +32,7 @@ class RedLightRule(BaseRule):
         max_stationary_iou: Optional[float] = None,
         max_step_px: Optional[float] = None,
         require_same_road_destination: bool = False,
+        accept_visual_tracked: bool = False,
         rearm_cooldown_ms: Optional[int] = None,
     ):
         super().__init__("red_light", rule_run_id, rearm_cooldown_ms=rearm_cooldown_ms)
@@ -43,6 +44,12 @@ class RedLightRule(BaseRule):
         self.max_stationary_iou = max_stationary_iou
         self.max_step_px = max_step_px
         self.require_same_road_destination = bool(require_same_road_destination)
+        self.accept_visual_tracked = bool(accept_visual_tracked)
+
+    def _is_evaluable(self, observation: TrackObservation) -> bool:
+        if observation.observation_kind == "detection":
+            return True
+        return bool(self.accept_visual_tracked and observation.visual_tracked and not observation.static_locked)
 
     def _has_genuine_body_motion(self, recent_bboxes, cur_bbox) -> bool:
         if self.min_center_displacement_px <= 0.0 and self.max_stationary_iou is None:
@@ -113,7 +120,7 @@ class RedLightRule(BaseRule):
         timeline: Optional[SignalTimeline],
     ) -> Optional[ViolationEvent]:
         key = (frame.segment_id, observation.track_id)
-        if observation.observation_kind != "detection":
+        if not self._is_evaluable(observation):
             return None
 
         if not timeline:

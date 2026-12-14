@@ -16,6 +16,7 @@ class VideoCanvasPlayer {
     this.windowRequestId = 0;
     this.processingSize = [1280, 720];
     this.scene = null;
+    this.showSceneOverlay = true;
     this.liveMode = false;
     this.liveFrame = null;
     this.liveMediaSize = null;
@@ -48,6 +49,13 @@ class VideoCanvasPlayer {
   setScene(scene) {
     this.scene = scene;
     if (this.liveMode) this._renderOverlay();
+  }
+
+  setShowSceneOverlay(visible) {
+    const next = Boolean(visible);
+    if (this.showSceneOverlay === next) return;
+    this.showSceneOverlay = next;
+    this._renderOverlay();
   }
 
   setViolationEvents(events) {
@@ -186,6 +194,7 @@ class VideoCanvasPlayer {
   }
 
   _renderScene() {
+    if (!this.showSceneOverlay) return;
     const scene = this.scene;
     if (!scene || !scene.reference_size) return;
     const size = scene.reference_size;
@@ -207,11 +216,13 @@ class VideoCanvasPlayer {
       }
       ctx.stroke();
     };
+    for (const road of Object.values(scene.roads || {})) {
+      for (const region of road.direction_regions || []) draw(region.polygon, "rgba(59, 130, 246, 0.5)", true);
+    }
     draw(scene.intersection_polygon, "rgba(236, 72, 153, 0.5)", true);
     for (const road of Object.values(scene.roads || {})) {
       draw(road.center_boundary, "rgba(245, 158, 11, 0.5)", false);
       for (const stop of road.stop_lines || []) draw(stop.line, "rgba(239, 68, 68, 0.5)", false);
-      for (const region of road.direction_regions || []) draw(region.polygon, "rgba(59, 130, 246, 0.5)", true);
     }
   }
 

@@ -17,6 +17,8 @@ class TrackObservation:
     trajectory_xy: List[List[int]] = field(default_factory=list)
     track_quality: str = "confirmed"
     observation_kind: str = "detection"
+    visual_tracked: bool = False
+    static_locked: bool = False
 
     @classmethod
     def from_dict(cls, data: dict) -> TrackObservation:
@@ -34,6 +36,8 @@ class TrackObservation:
             trajectory_xy=[[int(p[0]), int(p[1])] for p in data.get("trajectory_xy", [])],
             track_quality=str(data.get("track_quality", "confirmed")),
             observation_kind=str(data.get("observation_kind", "detection")),
+            visual_tracked=bool(data.get("visual_tracked", False)),
+            static_locked=bool(data.get("static_locked", False)),
         )
 
     def to_dict(self) -> dict:
@@ -46,6 +50,8 @@ class TrackObservation:
             "trajectory_xy": self.trajectory_xy,
             "track_quality": self.track_quality,
             "observation_kind": self.observation_kind,
+            "visual_tracked": self.visual_tracked,
+            "static_locked": self.static_locked,
         }
 
 
