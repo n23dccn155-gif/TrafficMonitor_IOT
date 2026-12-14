@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import datetime
 import logging
+import math
 import os
 import queue
 import threading
@@ -20,6 +21,8 @@ from src.traffic_monitor.traffic_rules.schemas import SceneConfig, SignalTimelin
 
 from ..models import RuleRunRecord, SceneConfigRecord, ViolationEventRecord
 from .droidcam_service import DroidCamManager
+from .video_stream_service import VideoStreamSource
+from .video_service import get_safe_video_path
 from .arduino_signal_service import ArduinoSignalService
 from .evidence_service import render_violation_evidence_from_frame
 from .live_signal_timer import LiveSignalTimer, parse_signal_config
@@ -60,6 +63,8 @@ class LiveProcessingManager:
         self._stop = threading.Event()
         self._thread = None
         self.run_id = None
+        self.source_mode = "live"
+        self._active_source = None
         self.status = "IDLE"
         self.error = ""
         self.latest_tracks = None
@@ -68,6 +73,7 @@ class LiveProcessingManager:
         self.signal_warning = ""
         self.event_count = 0
         self.live_violations = []
+        self._mp4_saved_fingerprints = []
         self._signal_thread = None
         self._evidence_queue = None
         self._evidence_thread = None
@@ -138,53 +144,127 @@ class LiveProcessingManager:
         """Milliseconds since this run started, on the same clock as frame timestamps."""
         return max(0, int(time.monotonic() * 1000) - self._start_monotonic_ms)
 
-    def start(self, scene_record: SceneConfigRecord, signal_config: dict) -> dict:
+    def get_active_frame_source(self):
+        """Return the active frame source (VideoStreamSource for MP4, else DroidCamManager)."""
+        with self._lock:
+            if self.source_mode == "mp4" and self._active_source is not None:
+                return self._active_source
+        return DroidCamManager.get_instance()
+
+    @staticmethod
+    def _is_duplicate_mp4_event(
+        event,
+        fingerprints: list[tuple[str, int, list[int]]],
+        window_ms: int = 2500,
+        max_center_dist_px: float = 80.0,
+        min_iou: float = 0.15,
+    ) -> bool:
+        """Prevent duplicate DB rows when the user seeks backward and replays a violation."""
+        bbox = event.bbox_xyxy
+        has_box = isinstance(bbox, (list, tuple)) and len(bbox) >= 4
+        cx = (bbox[0] + bbox[2]) / 2.0 if has_box else 0.0
+        cy = (bbox[1] + bbox[3]) / 2.0 if has_box else 0.0
+        for prev_rule, prev_ts, prev_bbox in fingerprints:
+            if prev_rule != event.rule_type:
+                continue
+            if abs(int(event.event_timestamp_ms) - prev_ts) > window_ms:
+                continue
+            if not has_box or len(prev_bbox) < 4:
+                return True
+            if bbox_iou(list(bbox), prev_bbox) >= min_iou:
+                return True
+            pcx = (prev_bbox[0] + prev_bbox[2]) / 2.0
+            pcy = (prev_bbox[1] + prev_bbox[3]) / 2.0
+            if math.hypot(cx - pcx, cy - pcy) <= max_center_dist_px:
+                return True
+        return False
+
+    def start(
+        self,
+        scene_record: SceneConfigRecord,
+        signal_config: dict | None = None,
+        source_mode: str = "live",
+        video_filename: str | None = None,
+    ) -> dict:
         with self._lifecycle_lock:
-            camera = DroidCamManager.get_instance()
-            if not camera.get_status()["connected"]:
-                raise ValueError("Camera chưa có khung hình mới. Hãy kết nối lại trước khi chạy nhận diện.")
-            signal_config = parse_signal_config(signal_config)
+            mode = "mp4" if source_mode == "mp4" else "live"
+            if mode == "mp4":
+                if not video_filename or not isinstance(video_filename, str):
+                    raise ValueError("Thiếu tên file video MP4 để phát trực tiếp.")
+                # Validate filename before stopping any running session.
+                get_safe_video_path(video_filename)
+                parsed_signal = None
+            else:
+                camera = DroidCamManager.get_instance()
+                if not camera.get_status()["connected"]:
+                    raise ValueError("Camera chưa có khung hình mới. Hãy kết nối lại trước khi chạy nhận diện.")
+                parsed_signal = parse_signal_config(signal_config)
+
             self.stop()
             self.prepare()
-            base_run_id = "live_" + datetime.datetime.now().strftime("%Y%m%d_%H%M%S_%f")[:-3]
+
+            if mode == "mp4":
+                source = VideoStreamSource.get_instance()
+                source.open(video_filename)
+                prefix = "mp4live_"
+                video_id = video_filename
+                timeline_mode = "unknown"
+            else:
+                source = DroidCamManager.get_instance()
+                prefix = "live_"
+                video_id = "live"
+                timeline_mode = "live"
+
+            base_run_id = prefix + datetime.datetime.now().strftime("%Y%m%d_%H%M%S_%f")[:-3]
             run_id = base_run_id
             suffix = 0
             while RuleRunRecord.objects.filter(rule_run_id=run_id).exists():
                 suffix += 1
                 run_id = f"{base_run_id}_{suffix}"
             timeline = SignalTimeline(
-                timeline_id=f"timeline_{run_id}", version=1, video_id="live", mode="live", changes=[],
+                timeline_id=f"timeline_{run_id}", version=1, video_id=video_id, mode=timeline_mode, changes=[],
             )
             stop_event = threading.Event()
             ev_queue = queue.Queue()
             with self._lock:
                 self.run_id = run_id
+                self.source_mode = mode
+                self._active_source = source
                 self.status = "STARTING"
                 self.error = ""
                 self.latest_tracks = None
                 self.timeline = timeline
-                self.signal_timer = LiveSignalTimer(timeline, signal_config, now_ms=0)
+                self.signal_timer = (
+                    LiveSignalTimer(timeline, parsed_signal, now_ms=0) if mode == "live" else None
+                )
                 self.signal_warning = ""
                 self.event_count = 0
                 self.live_violations = []
+                self._mp4_saved_fingerprints = []
                 self._start_monotonic_ms = int(time.monotonic() * 1000)
                 self.last_result_monotonic_ms = 0
                 self._stop = stop_event
                 self._evidence_queue = ev_queue
             self._thread = threading.Thread(
-                target=self._worker, args=(run_id, scene_record, camera, timeline, stop_event), daemon=True,
+                target=self._worker, args=(run_id, scene_record, source, timeline, stop_event), daemon=True,
             )
-            self._signal_thread = threading.Thread(target=self._signal_worker, args=(stop_event,), daemon=True)
+            self._signal_thread = (
+                threading.Thread(target=self._signal_worker, args=(stop_event,), daemon=True)
+                if mode == "live" else None
+            )
             self._evidence_thread = threading.Thread(
                 target=self._evidence_worker, args=(ev_queue, run_id), daemon=True,
             )
             self._thread.start()
-            self._signal_thread.start()
+            if self._signal_thread is not None:
+                self._signal_thread.start()
             self._evidence_thread.start()
             return self.get_status()
 
     def stop(self):
         with self._lifecycle_lock:
+            was_mp4 = self.source_mode == "mp4"
+            active_source = self._active_source
             self._stop.set()
             for thread in (self._thread, self._signal_thread):
                 if thread and thread.is_alive():
@@ -199,12 +279,20 @@ class LiveProcessingManager:
             self._signal_thread = None
             self._evidence_queue = None
             self._evidence_thread = None
+            if was_mp4 and active_source is not None:
+                try:
+                    active_source.stop()
+                except Exception:
+                    logger.exception("Failed to stop MP4 video stream source")
             with self._lock:
                 self.status = "IDLE"
+                self.source_mode = "live"
+                self._active_source = None
                 self.latest_tracks = None
                 self.timeline = None
                 self.signal_timer = None
                 self.live_violations = []
+                self._mp4_saved_fingerprints = []
 
     def _evidence_worker(self, ev_queue: queue.Queue, run_id: str) -> None:
         """Render evidence JPEGs and insert DB rows asynchronously so YOLO never stalls."""
@@ -227,7 +315,8 @@ class LiveProcessingManager:
 
     def is_running(self) -> bool:
         with self._lock:
-            return self.signal_timer is not None and self.status in {"STARTING", "RUNNING"}
+            has_session = self.signal_timer is not None or self.source_mode == "mp4"
+            return has_session and self.status in {"STARTING", "RUNNING"}
 
     def set_signal(self, signal_config: dict) -> bool:
         """Change timer durations or switch to a manual phase during a live run."""
@@ -266,7 +355,12 @@ class LiveProcessingManager:
             stop_event.wait(0.05)
 
     def get_status(self):
-        camera_status = DroidCamManager.get_instance().get_status()
+        with self._lock:
+            mode = self.source_mode
+            active_source = self._active_source if mode == "mp4" else None
+        source = active_source if active_source is not None else DroidCamManager.get_instance()
+        camera_status = source.get_status()
+        playback = source.get_playback_state() if (mode == "mp4" and hasattr(source, "get_playback_state")) else None
         with self._lock:
             timer = self.signal_timer
             now_ms = self._run_ms()
@@ -277,14 +371,23 @@ class LiveProcessingManager:
                 model_loaded = isinstance(self._model, tuple)
                 model_ready = self._model_ready.is_set()
                 model_backend = self._model_backend
+            latest_frame = self.latest_tracks
+            if latest_frame is not None and playback is not None:
+                latest_frame = {
+                    **latest_frame,
+                    "paused": playback["paused"],
+                    "ended": playback["ended"],
+                }
             return {
                 "run_id": self.run_id, "status": self.status, "error": self.error,
+                "source_type": mode,
+                "playback": playback,
                 "phase": timer.phase if timer else "UNKNOWN",
                 "signal": timer.state(now_ms) if timer else None,
                 "signal_warning": self.signal_warning,
                 "event_count": self.event_count,
                 "live_violations": list(self.live_violations[-200:]),
-                "frame": self.latest_tracks,
+                "frame": latest_frame,
                 "camera": camera_status,
                 "detector_warning": model_error,
                 "model_ready": model_ready,
@@ -352,41 +455,67 @@ class LiveProcessingManager:
             start_ms = self._start_monotonic_ms
             last_timestamp_ms = 0
             last_camera_timestamp = 0
+            last_frame_seq = 0
+            last_seek_epoch = 0
             frame_index = 0
             model_reset = False
             segment_index = 0
             was_paused = False
+            is_mp4_source = hasattr(camera, "get_frame_snapshot")
             while not stop_event.is_set():
-                with camera._lock:
-                    camera_timestamp = camera.latest_timestamp_ms
-                    source_frame = camera.latest_frame
-                if (source_frame is None or camera_timestamp == last_camera_timestamp
-                        or int(time.time() * 1000) - camera_timestamp > 2000):
-                    stop_event.wait(0.01)
-                    continue
-                if last_camera_timestamp and camera_timestamp - last_camera_timestamp > 3000:
-                    # A reconnect starts a fresh local-ID space and rule segment.
-                    track_filter.clear()
-                    car_scale.clear()
-                    model_reset = False
-                    segment_index += 1
-                last_camera_timestamp = camera_timestamp
-                with self._lock:
-                    timer = self.signal_timer
-                    if timer is not None:
-                        timer.advance(self._run_ms())
-                    paused = timer is not None and timer.paused
-                if paused != was_paused:
-                    # A new rule segment prevents a crossing during manual control
-                    # from becoming a violation when enforcement resumes. YOLO keeps tracking.
-                    engine.reset()
-                    segment_index += 1
-                was_paused = paused
-                # Mốc của frame là lúc camera nhận ảnh (trừ đi tuổi của frame), cùng đồng hồ
-                # monotonic với các lần đổi pha đèn; không dùng lúc YOLO xử lý xong.
-                frame_age_ms = max(0, int(time.time() * 1000) - camera_timestamp)
-                timestamp_ms = max(last_timestamp_ms, int(time.monotonic() * 1000) - frame_age_ms - start_ms, 0)
-                last_timestamp_ms = timestamp_ms
+                source_paused = False
+                source_ended = False
+                seek_epoch = 0
+                if is_mp4_source:
+                    source_frame, frame_seq, video_pos_ms, seek_epoch, source_paused, source_ended = camera.get_frame_snapshot()
+                    if source_frame is None or (frame_seq == last_frame_seq and seek_epoch == last_seek_epoch):
+                        stop_event.wait(0.015)
+                        continue
+                    if seek_epoch != last_seek_epoch:
+                        # Seek / restart: reset track state & rule engine cleanly so
+                        # jumping across timestamps never triggers false violations,
+                        # while keeping monotonic IDs and learned car scale intact.
+                        track_filter.clear(reset_ids=False)
+                        engine.reset()
+                        model_reset = False
+                        segment_index += 1
+                        last_timestamp_ms = 0
+                        last_seek_epoch = seek_epoch
+                    last_frame_seq = frame_seq
+                    frame_age_ms = 0
+                    timestamp_ms = max(last_timestamp_ms, int(video_pos_ms), 0)
+                    last_timestamp_ms = timestamp_ms
+                else:
+                    with camera._lock:
+                        camera_timestamp = camera.latest_timestamp_ms
+                        source_frame = camera.latest_frame
+                    if (source_frame is None or camera_timestamp == last_camera_timestamp
+                            or int(time.time() * 1000) - camera_timestamp > 2000):
+                        stop_event.wait(0.01)
+                        continue
+                    if last_camera_timestamp and camera_timestamp - last_camera_timestamp > 3000:
+                        # A reconnect starts a fresh local-ID space and rule segment.
+                        track_filter.clear(reset_ids=False)
+                        car_scale.clear()
+                        model_reset = False
+                        segment_index += 1
+                    last_camera_timestamp = camera_timestamp
+                    with self._lock:
+                        timer = self.signal_timer
+                        if timer is not None:
+                            timer.advance(self._run_ms())
+                        paused = timer is not None and timer.paused
+                    if paused != was_paused:
+                        # A new rule segment prevents a crossing during manual control
+                        # from becoming a violation when enforcement resumes. YOLO keeps tracking.
+                        engine.reset()
+                        segment_index += 1
+                    was_paused = paused
+                    # Mốc của frame là lúc camera nhận ảnh (trừ đi tuổi của frame), cùng đồng hồ
+                    # monotonic với các lần đổi pha đèn; không dùng lúc YOLO xử lý xong.
+                    frame_age_ms = max(0, int(time.time() * 1000) - camera_timestamp)
+                    timestamp_ms = max(last_timestamp_ms, int(time.monotonic() * 1000) - frame_age_ms - start_ms, 0)
+                    last_timestamp_ms = timestamp_ms
                 track_filter.next_frame()
                 source_h, source_w = source_frame.shape[:2]
                 processing_size = [source_w, source_h]
@@ -620,8 +749,11 @@ class LiveProcessingManager:
                     "camera_id": "CAM_01", "frame_index": frame_index,
                     "segment_id": f"seg{segment_index}",
                     "video_timestamp_ms": timestamp_ms, "processing_size": [width, height],
-                    "inference_ms": inference_ms,
-                    "frame_age_ms": frame_age_ms,
+                    "inference_ms": 0 if (source_paused or source_ended) else inference_ms,
+                    "frame_age_ms": 0 if (source_paused or source_ended) else frame_age_ms,
+                    "paused": bool(source_paused),
+                    "ended": bool(source_ended),
+                    "seek_epoch": seek_epoch,
                     "roi_xyxy": list(roi),
                     "tracks": tracks,
                     "yolo_detections": yolo_detections,
@@ -643,17 +775,23 @@ class LiveProcessingManager:
                     self.latest_tracks = frame_data
                     self.last_result_monotonic_ms = int(time.monotonic() * 1000)
                     self.status = "RUNNING"
-                    # Ghi mọi lần đổi pha tới thời điểm này trước khi xét luật.
-                    self.signal_timer.advance(self._run_ms())
-                    # Check again after inference: the operator may have switched
-                    # to flashing yellow while YOLO was processing this frame.
-                    enforcement_paused = (self.signal_timer.paused or
-                                          timeline.get_phase_at(timestamp_ms) == "ALL_YELLOW")
+                    if self.signal_timer is not None:
+                        # Ghi mọi lần đổi pha tới thời điểm này trước khi xét luật.
+                        self.signal_timer.advance(self._run_ms())
+                        # Check again after inference: the operator may have switched
+                        # to flashing yellow while YOLO was processing this frame.
+                        enforcement_paused = (
+                            self.signal_timer.paused
+                            or timeline.get_phase_at(timestamp_ms) == "ALL_YELLOW"
+                        )
+                    else:
+                        enforcement_paused = False
                     events = [] if enforcement_paused else engine.process_frame(TrackFrame.from_dict(frame_data))
                 current_boxes = {track["track_id"]: track["bbox_xyxy"] for track in tracks}
                 if events:
                     known_ids = {item["event_id"] for item in self.live_violations}
                     new_live_items = []
+                    events_to_persist = []
                     for event in events:
                         if event.track_id in current_boxes:
                             # Evidence is taken from this frame, so its box and time
@@ -666,6 +804,7 @@ class LiveProcessingManager:
                             known_ids.add(event.event_id)
                             new_live_items.append({
                                 "event_id": event.event_id,
+                                "segment_id": event.segment_id,
                                 "rule_type": event.rule_type,
                                 "track_id": event.track_id,
                                 "vehicle_type": event.vehicle_type,
@@ -673,20 +812,28 @@ class LiveProcessingManager:
                                 "reason": event.reason,
                                 "review_status": "pending",
                             })
+                        if is_mp4_source and self._is_duplicate_mp4_event(event, self._mp4_saved_fingerprints):
+                            continue
+                        if is_mp4_source:
+                            self._mp4_saved_fingerprints.append(
+                                (event.rule_type, int(event.event_timestamp_ms), list(event.bbox_xyxy))
+                            )
+                        events_to_persist.append(event)
                     if new_live_items:
                         with self._lock:
                             if self.run_id == run_id:
                                 self.live_violations.extend(new_live_items)
-                    ev_queue = self._evidence_queue
-                    if ev_queue is not None:
-                        ev_frame = source_frame.copy()
-                        for event in events:
-                            ev_queue.put((event, ev_frame, run_record, scene.reference_size))
-                    else:
-                        for event in events:
-                            if self._save_event(event, source_frame, run_record, scene.reference_size):
-                                with self._lock:
-                                    self.event_count += 1
+                    if events_to_persist:
+                        ev_queue = self._evidence_queue
+                        if ev_queue is not None:
+                            ev_frame = source_frame.copy()
+                            for event in events_to_persist:
+                                ev_queue.put((event, ev_frame, run_record, scene.reference_size))
+                        else:
+                            for event in events_to_persist:
+                                if self._save_event(event, source_frame, run_record, scene.reference_size):
+                                    with self._lock:
+                                        self.event_count += 1
                 frame_index += 1
         except Exception as exc:
             with self._lock:

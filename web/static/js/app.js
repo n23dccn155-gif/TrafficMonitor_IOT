@@ -15,12 +15,20 @@ class Application {
     this.currentSceneId = null;
     this.currentRuleRunId = null;
     this.isSaving = false;
+    this._isSeekingSlider = false;
+    this._pendingSeekEpoch = null;
+    this._mp4Playback = null;
+    this._mp4ControlsBound = false;
 
     // Components
     this.player = null;
     this.signalPanel = null;
     this.editor = null;
     this.eventsManager = null;
+  }
+
+  _isStreamMode() {
+    return this.selectedSourceType === "live" || this.selectedSourceType === "mp4";
   }
 
   setupComponents() {
@@ -31,6 +39,119 @@ class Application {
     this.signalPanel = new SignalPanel();
     this.editor = new RoadConventionEditor("editorCanvas");
     this.eventsManager = new ViolationEventsManager(this.player);
+    this.eventsManager.onSeekRequest = (timestampMs) => {
+      if (this.selectedSourceType === "mp4" && this.currentStep === 3) {
+        this.seekMp4Playback(Math.max(0, (timestampMs || 0) - 1500));
+      }
+    };
+    this._bindMp4PlaybackControls();
+  }
+
+  _bindMp4PlaybackControls() {
+    if (this._mp4ControlsBound || typeof document === "undefined") return;
+    const slider = document.getElementById("mp4SeekSlider");
+    if (!slider || typeof slider.addEventListener !== "function") return;
+    this._mp4ControlsBound = true;
+    const beginDrag = () => {
+      this._isSeekingSlider = true;
+    };
+    slider.addEventListener("pointerdown", beginDrag);
+    slider.addEventListener("mousedown", beginDrag);
+    slider.addEventListener("touchstart", beginDrag);
+    // While dragging, only preview the timecode locally without spamming the server.
+    slider.addEventListener("input", () => {
+      this._isSeekingSlider = true;
+      this._updateMp4TimeLabel(Number(slider.value) || 0, Number(slider.max) || 0);
+    });
+    // Send exactly one seek command when the user clicks or releases the slider.
+    slider.addEventListener("change", () => {
+      const targetMs = Math.max(0, Math.round(Number(slider.value) || 0));
+      this._isSeekingSlider = false;
+      this.seekMp4Playback(targetMs);
+    });
+  }
+
+  _formatPlaybackMs(ms) {
+    const safe = Math.max(0, Number(ms) || 0);
+    const totalTenths = Math.floor(safe / 100);
+    const tenths = totalTenths % 10;
+    const totalSec = Math.floor(totalTenths / 10);
+    const sec = totalSec % 60;
+    const min = Math.floor(totalSec / 60);
+    return `${String(min).padStart(2, "0")}:${String(sec).padStart(2, "0")}.${tenths}`;
+  }
+
+  _updateMp4TimeLabel(currentMs, durationMs) {
+    const timeEl = document.getElementById("mp4PlaybackTime");
+    if (timeEl) {
+      timeEl.textContent = `${this._formatPlaybackMs(currentMs)} / ${this._formatPlaybackMs(durationMs)}`;
+    }
+  }
+
+  _applyMp4PlaybackState(playback) {
+    if (!playback) return;
+    this._mp4Playback = playback;
+    const btn = document.getElementById("mp4PlayPauseBtn");
+    if (btn) {
+      if (playback.ended) btn.textContent = "▶ Phát lại";
+      else if (playback.paused) btn.textContent = "▶ Tiếp tục";
+      else btn.textContent = "⏸ Tạm dừng";
+    }
+    const durationMs = Math.max(0, Number(playback.duration_ms) || 0);
+    const currentMs = Math.max(0, Math.min(durationMs || Number(playback.current_ms) || 0, Number(playback.current_ms) || 0));
+    const slider = document.getElementById("mp4SeekSlider");
+    if (slider) {
+      slider.max = String(Math.max(1, durationMs));
+    }
+    const epoch = Number(playback.seek_epoch) || 0;
+    if (this._pendingSeekEpoch != null && epoch >= this._pendingSeekEpoch) {
+      this._pendingSeekEpoch = null;
+    }
+    if (!this._isSeekingSlider && this._pendingSeekEpoch == null) {
+      if (slider) slider.value = String(currentMs);
+      this._updateMp4TimeLabel(currentMs, durationMs);
+    }
+  }
+
+  async sendMp4PlaybackCommand(payload) {
+    if (this.selectedSourceType !== "mp4" || this.currentStep !== 3) return null;
+    try {
+      const res = await fetch("/api/live/playback/", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(payload),
+      });
+      const data = await res.json();
+      if (!res.ok) throw new Error(data.error || "Không điều khiển được phát lại video");
+      if (data.playback) {
+        if (payload.action === "seek" || payload.action === "restart") {
+          this._pendingSeekEpoch = Number(data.playback.seek_epoch) || 0;
+        }
+        this._applyMp4PlaybackState(data.playback);
+      }
+      return data.playback || null;
+    } catch (e) {
+      console.warn("Lỗi điều khiển phát lại MP4:", e);
+      return null;
+    }
+  }
+
+  toggleMp4Pause() {
+    return this.sendMp4PlaybackCommand({ action: "toggle_pause" });
+  }
+
+  restartMp4Playback() {
+    this._isSeekingSlider = false;
+    return this.sendMp4PlaybackCommand({ action: "restart" });
+  }
+
+  seekMp4Playback(positionMs) {
+    const targetMs = Math.max(0, Math.round(Number(positionMs) || 0));
+    this._pendingSeekEpoch = (Number(this._mp4Playback?.seek_epoch) || 0) + 1;
+    const slider = document.getElementById("mp4SeekSlider");
+    if (slider) slider.value = String(targetMs);
+    this._updateMp4TimeLabel(targetMs, Number(this._mp4Playback?.duration_ms) || Number(slider?.max) || 0);
+    return this.sendMp4PlaybackCommand({ action: "seek", position_ms: targetMs });
   }
 
   async init() {
@@ -67,11 +188,21 @@ class Application {
       this.signalPanel?.stopTimedCycle();
       this.stopLivePolling(this._keepServerDrivenOnStepReset);
       this.stopLivePreview();
+      this._isSeekingSlider = false;
+      this._pendingSeekEpoch = null;
+      this._mp4Playback = null;
+      const pbBar = document.getElementById("mp4PlaybackBar");
+      if (pbBar) pbBar.style.display = "none";
       s1.classList.add("active");
     } else if (step === 2) {
       this.signalPanel?.stopTimedCycle();
       this.stopLivePolling();
       this.stopLivePreview();
+      this._isSeekingSlider = false;
+      this._pendingSeekEpoch = null;
+      this._mp4Playback = null;
+      const pbBar = document.getElementById("mp4PlaybackBar");
+      if (pbBar) pbBar.style.display = "none";
       s1.classList.add("completed");
       s2.classList.add("active");
     } else if (step === 3) {
@@ -120,47 +251,44 @@ class Application {
       const rulesButton = document.getElementById("rulesRunButton");
       const trackingControl = document.getElementById("trackingControl");
       const signalContextNote = document.getElementById("signalContextNote");
-      if (rulesButton) rulesButton.style.display = this.selectedSourceType === "live" ? "none" : "inline-flex";
-      if (trackingControl) trackingControl.style.display = this.selectedSourceType === "live" ? "none" : "inline-flex";
+      const mp4PlaybackBar = document.getElementById("mp4PlaybackBar");
+      const timecodeDisplay = document.getElementById("timecodeDisplay");
+      if (rulesButton) rulesButton.style.display = "none";
+      if (trackingControl) trackingControl.style.display = "none";
+      if (mp4PlaybackBar) mp4PlaybackBar.style.display = this.selectedSourceType === "mp4" ? "flex" : "none";
+      if (timecodeDisplay) timecodeDisplay.style.display = this.selectedSourceType === "mp4" ? "none" : "inline";
       if (signalContextNote) signalContextNote.textContent = this.selectedSourceType === "mp4"
         ? "Video mẫu không có dữ liệu pha đèn: bảng đèn chạy độc lập, không dùng để chấm vượt đèn đỏ."
         : "Camera trực tiếp: pha đèn được dùng để xét vượt đèn đỏ.";
 
+      if (this.player && this.player.video) {
+        this.player.video.pause?.();
+        this.player.video.style.display = "none";
+      }
+      let liveImg = document.getElementById("liveMonitorImg");
+      if (!liveImg) {
+        liveImg = document.createElement("img");
+        liveImg.id = "liveMonitorImg";
+        liveImg.style.width = "100%";
+        liveImg.style.height = "100%";
+        liveImg.style.objectFit = "contain";
+        const wrapper = document.querySelector(".monitor-viewport-wrapper");
+        if (wrapper) wrapper.prepend(liveImg);
+      }
+      liveImg.style.display = "block";
+      this.player.setLiveMode(true);
+
       if (this.selectedSourceType === "live") {
         // Live Camera Mode (DroidCam)
         this._setMonitoringBadge("Đang Giám Sát Trực Tiếp (DroidCam)", "green");
-        if (this.player && this.player.video) {
-          this.player.video.style.display = "none";
-        }
-        let liveImg = document.getElementById("liveMonitorImg");
-        if (!liveImg) {
-          liveImg = document.createElement("img");
-          liveImg.id = "liveMonitorImg";
-          liveImg.style.width = "100%";
-          liveImg.style.height = "100%";
-          liveImg.style.objectFit = "contain";
-          const wrapper = document.querySelector(".monitor-viewport-wrapper");
-          if (wrapper) wrapper.prepend(liveImg);
-        }
-        liveImg.style.display = "block";
-        this.player.setLiveMode(true);
         this.startLivePreview(liveImg);
-        // Polling starts only after startLiveProcessing() succeeds, so a failed
-        // startup is not left showing a fake "monitoring" state.
       } else {
-        // MP4 Video Mode
-        this._setMonitoringBadge("Đang Giám Sát Tự Động (Video)", "blue");
-        const liveImg = document.getElementById("liveMonitorImg");
-        if (liveImg) liveImg.style.display = "none";
-        this.stopLivePreview();
-        this.player.setLiveMode(false);
-
-        if (this.player && this.player.video) {
-          this.player.video.style.display = "block";
-          this.player.video.src = `/api/videos/${encodeURIComponent(this.currentVideo)}/stream/`;
-          this.player.video.play().catch(() => {});
-          this.player.setRun(this.currentTrackingRunId);
-        }
+        // MP4-as-Live Mode: stream preview starts right after startLiveProcessing() opens the file
+        // so we never flash a stale frame from an earlier DroidCam session.
+        this._setMonitoringBadge("Đang khởi động phát video & nhận diện...", "yellow");
+        this._updateMp4TimeLabel(0, 0);
+        const playBtn = document.getElementById("mp4PlayPauseBtn");
+        if (playBtn) playBtn.textContent = "⏸ Tạm dừng";
       }
 
       this._syncSceneOverlayButton();
@@ -381,12 +509,7 @@ class Application {
         return;
       }
       this.currentVideo = sel.value;
-      try {
-        await this.loadTrackingRuns();
-        this.setStep(2);
-      } catch (error) {
-        alert(`Không chuẩn bị được video: ${error.message}`);
-      }
+      this.setStep(2);
     } else {
       this.currentVideo = "live";
       const btn = document.getElementById("confirmSourceBtn");
@@ -415,21 +538,24 @@ class Application {
 
   resetToSourceSelection() {
     const wasLive = this.selectedSourceType === "live";
+    const wasMp4 = this.selectedSourceType === "mp4";
     const shouldRestoreAuto = wasLive && Boolean(this.signalPanel?.hardwareEnabled && this.signalPanel.mode === "timed");
     this.stopLivePolling(wasLive);
     this.stopLivePreview();
     this._keepServerDrivenOnStepReset = wasLive;
     this.setStep(1);
     this._keepServerDrivenOnStepReset = false;
-    if (wasLive) {
+    if (wasLive || wasMp4) {
       return fetch("/api/live/processing/", { method: "DELETE" })
         .catch(() => {})
         .finally(() => {
-          this.signalPanel?.setServerDriven(false);
-          if (shouldRestoreAuto && this.signalPanel?.hardwareEnabled && this.signalPanel.mode === "timed") {
-            return this.signalPanel.sendHardwareAuto().catch((e) => {
-              this.signalPanel.showHardwareStatus(`Lỗi Arduino: ${e.message}`);
-            });
+          if (wasLive) {
+            this.signalPanel?.setServerDriven(false);
+            if (shouldRestoreAuto && this.signalPanel?.hardwareEnabled && this.signalPanel.mode === "timed") {
+              return this.signalPanel.sendHardwareAuto().catch((e) => {
+                this.signalPanel.showHardwareStatus(`Lỗi Arduino: ${e.message}`);
+              });
+            }
           }
         });
     }
@@ -446,7 +572,7 @@ class Application {
       if (fallbackStarted || token !== this.livePreviewToken) return;
       fallbackStarted = true;
       const next = () => {
-        if (token !== this.livePreviewToken || this.currentStep !== 3 || this.selectedSourceType !== "live") return;
+        if (token !== this.livePreviewToken || this.currentStep !== 3 || !this._isStreamMode()) return;
         const frame = new Image();
         this.liveProbe = frame;
         frame.onload = () => {
@@ -479,7 +605,7 @@ class Application {
       }
     };
     liveImg.onerror = () => {
-      if (token !== this.livePreviewToken || this.currentStep !== 3 || this.selectedSourceType !== "live") return;
+      if (token !== this.livePreviewToken || this.currentStep !== 3 || !this._isStreamMode()) return;
       startPollingFallback();
     };
     liveImg.src = `/api/live/stream/?t=${Date.now()}`;
@@ -540,12 +666,7 @@ class Application {
       this.currentRuleRunId = null;
       this.player.setScene(data);
       this.setStep(3);
-      if (this.selectedSourceType === "live") {
-        await this.startLiveProcessing();
-      } else {
-        await this.ensureTrackingRun();
-        if (this.currentStep === 3 && this.currentTrackingRunId) await this.triggerRerunRules();
-      }
+      await this.startLiveProcessing();
     } catch (e) {
       if (this.currentStep === 3) this._setMonitoringBadge(`Lỗi xử lý: ${e.message}`, "red");
       else alert("Lỗi khi lưu quy ước đường: " + e.message);
@@ -555,27 +676,45 @@ class Application {
   }
 
   async startLiveProcessing() {
-    this._setMonitoringBadge("Đang khởi động nhận diện...", "yellow");
+    const isMp4 = this.selectedSourceType === "mp4";
+    this._setMonitoringBadge(
+      isMp4 ? "Đang mở video & khởi động nhận diện..." : "Đang khởi động nhận diện...",
+      "yellow"
+    );
     try {
+      const body = isMp4
+        ? {
+            source_type: "mp4",
+            source_id: this.currentVideo,
+            scene_config_id: this.currentSceneId,
+          }
+        : {
+            source_type: "live",
+            scene_config_id: this.currentSceneId,
+            signal: this.signalPanel.serverConfig(),
+          };
       const res = await fetch("/api/live/processing/", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({
-          scene_config_id: this.currentSceneId,
-          signal: this.signalPanel.serverConfig(),
-        }),
+        body: JSON.stringify(body),
       });
       const data = await res.json();
       if (!res.ok) throw new Error(data.error || "Không khởi động được nhận diện");
       this.currentRuleRunId = data.run_id;
-      this.signalPanel.setServerDriven(true);
-      this.signalPanel.applyServerState(data.signal);
+      if (isMp4) {
+        this._applyMp4PlaybackState(data.playback);
+        const liveImg = document.getElementById("liveMonitorImg");
+        if (liveImg) this.startLivePreview(liveImg);
+      } else {
+        this.signalPanel.setServerDriven(true);
+        this.signalPanel.applyServerState(data.signal);
+      }
       this.eventsManager.loadEvents(this.currentRuleRunId);
       this.startLivePolling();
     } catch (e) {
       // Failed to start: do not pretend the run is being monitored.
       this.currentRuleRunId = null;
-      this.signalPanel.setServerDriven(false);
+      if (!isMp4) this.signalPanel.setServerDriven(false);
       this.stopLivePolling();
       this._setMonitoringBadge(`Lỗi xử lý: ${e.message}`, "red");
     }
@@ -589,33 +728,39 @@ class Application {
     let polling = false;
     let lastEventCount = null;
     const poll = async () => {
-      if (this.currentStep !== 3 || this.selectedSourceType !== "live" || polling) return;
+      if (this.currentStep !== 3 || !this._isStreamMode() || polling) return;
       polling = true;
+      const isMp4 = this.selectedSourceType === "mp4";
       const seqAtStart = this.signalConfigSeq || 0;
       try {
         const res = await fetch("/api/live/processing/");
-        if (!res.ok) throw new Error("Cannot read camera status");
+        if (!res.ok) throw new Error("Cannot read processing status");
         const data = await res.json();
         let cameraStatus = data.camera;
-        if (!cameraStatus) {
+        if (!cameraStatus && !isMp4) {
           const cameraRes = await fetch("/api/live/status/");
           if (!cameraRes.ok) throw new Error("Cannot read camera status");
           cameraStatus = await cameraRes.json();
         }
-        if (!cameraStatus.connected || cameraStatus.frame_age_ms > 2000) {
+        if (!isMp4 && (!cameraStatus?.connected || cameraStatus.frame_age_ms > 2000)) {
           this._setMonitoringBadge("Mất khung hình camera — đang kết nối lại", "red");
           this.player.setLiveFrame(null);
           return;
         }
         if (data.run_id === this.currentRuleRunId) {
-          // A response that started before the latest manual phase send must not
-          // overwrite the newer phase the user just picked.
-          const signalIsStale = (this.signalConfigSeq || 0) !== seqAtStart
-            || (this.lastSignalSentAt && Date.now() - this.lastSignalSentAt < 1000);
-          if (!signalIsStale) this.signalPanel.applyServerState(data.signal);
-          if (data.signal_warning) this.signalPanel.showHardwareStatus(data.signal_warning);
+          if (isMp4) {
+            if (data.playback) this._applyMp4PlaybackState(data.playback);
+          } else {
+            // A response that started before the latest manual phase send must not
+            // overwrite the newer phase the user just picked.
+            const signalIsStale = (this.signalConfigSeq || 0) !== seqAtStart
+              || (this.lastSignalSentAt && Date.now() - this.lastSignalSentAt < 1000);
+            if (!signalIsStale) this.signalPanel.applyServerState(data.signal);
+            if (data.signal_warning) this.signalPanel.showHardwareStatus(data.signal_warning);
+          }
+          const isPausedOrEnded = isMp4 && Boolean(data.playback?.paused || data.playback?.ended);
           const frameWithLag = data.frame ? { ...data.frame, result_age_ms: data.result_age_ms } : null;
-          this.player.setLiveFrame(data.result_age_ms > 5000 ? null : frameWithLag);
+          this.player.setLiveFrame(!isPausedOrEnded && data.result_age_ms > 5000 ? null : frameWithLag);
           this.eventsManager?.setLiveViolations?.(data.live_violations || []);
           if (data.status === "RUNNING") {
             const stats = data.frame?.detection_stats || {};
@@ -623,10 +768,20 @@ class Application {
             const detected = stats.yolo_detections || 0;
             if (data.detector_warning) {
               this._setMonitoringBadge("Lỗi YOLO: " + data.detector_warning, "red");
-            } else if (data.signal?.paused) {
-              this._setMonitoringBadge(`Đang nhận diện · ${tracked} xe có ID, ${detected} xe chưa có ID · tạm ngưng xử lý vi phạm`, "yellow");
             } else if (!data.model_ready) {
               this._setMonitoringBadge("Đang tải mô hình YOLOv8...", "yellow");
+            } else if (isMp4) {
+              if (data.playback?.ended) {
+                this._setMonitoringBadge(`Video MP4 · Đã phát hết · ${tracked} xe có ID`, "blue");
+              } else if (data.playback?.paused) {
+                this._setMonitoringBadge(`Video MP4 · Đã tạm dừng · ${tracked} xe có ID`, "yellow");
+              } else if (data.result_age_ms > 5000) {
+                this._setMonitoringBadge("Nhận diện đang chậm — kiểm tra tải CPU", "yellow");
+              } else {
+                this._setMonitoringBadge(`Video MP4 · ${tracked} xe YOLO có ID, ${detected} xe chưa có ID`, "green");
+              }
+            } else if (data.signal?.paused) {
+              this._setMonitoringBadge(`Đang nhận diện · ${tracked} xe có ID, ${detected} xe chưa có ID · tạm ngưng xử lý vi phạm`, "yellow");
             } else if (data.result_age_ms > 5000) {
               this._setMonitoringBadge("Nhận diện đang chậm — kiểm tra tải CPU", "yellow");
             } else if (!tracked && !detected && stats.rejected_boxes > 0) {

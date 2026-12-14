@@ -195,6 +195,8 @@ class ViolationEventsManager {
           this.displayViolationInCard(ev);
           if (this.player && !this.player.liveMode) {
             this.player.seek(ev.event_timestamp_ms);
+          } else if (typeof this.onSeekRequest === "function") {
+            this.onSeekRequest(ev.event_timestamp_ms);
           }
         });
 

@@ -333,6 +333,39 @@ html, body {
   padding: 0 1rem;
 }
 
+.mp4-playback-bar {
+  height: 38px;
+  background: #f8fafc;
+  border-top: 1px solid var(--border-color);
+  display: flex;
+  align-items: center;
+  gap: 0.6rem;
+  padding: 0 1rem;
+}
+
+.mp4-ctrl-btn {
+  padding: 4px 10px;
+  font-size: 0.75rem;
+  white-space: nowrap;
+}
+
+.mp4-seek-slider {
+  flex: 1;
+  min-width: 120px;
+  accent-color: var(--color-primary);
+  cursor: pointer;
+}
+
+.mp4-playback-time {
+  font-size: 0.76rem;
+  font-weight: 600;
+  font-variant-numeric: tabular-nums;
+  color: var(--text-body);
+  white-space: nowrap;
+  min-width: 96px;
+  text-align: right;
+}
+
 /* Button & Input Standards */
 button {
   font-family: inherit;

@@ -213,6 +213,8 @@ def video_upload_api(request):
             "size_bytes": dest_path.stat().st_size,
         },
     )
+    # Warm up YOLO ONNX early while the user proceeds to Step 2.
+    LiveProcessingManager.get_instance().prepare()
 
     return JsonResponse({"status": "success", "filename": clean_filename})
 
@@ -234,6 +236,9 @@ def video_snapshot_api(request, filename: str):
         return JsonResponse({"error": str(exc)}, status=403)
     if not jpeg_bytes:
         return HttpResponse("Unable to extract snapshot", status=404)
+    if filename not in ("live", "droidcam") and not filename.startswith("http"):
+        # Preload YOLO ONNX while the user draws road conventions on Frame 0.
+        LiveProcessingManager.get_instance().prepare()
     response = HttpResponse(jpeg_bytes, content_type="image/jpeg")
     response["Cache-Control"] = "no-cache, no-store, must-revalidate, max-age=0"
     response["Pragma"] = "no-cache"
@@ -742,7 +747,7 @@ def live_connect_api(request):
 
 
 def live_preview_api(request):
-    mgr = DroidCamManager.get_instance()
+    mgr = LiveProcessingManager.get_instance().get_active_frame_source()
     jpeg_bytes = mgr.get_latest_jpeg(wait_timeout=0.1, max_age_ms=2000)
     if not jpeg_bytes:
         return HttpResponse("No live frame available", status=503)
@@ -754,13 +759,13 @@ def live_preview_api(request):
 
 
 def live_stream_api(request):
-    """Stream live DroidCam frames as multipart MJPEG (~20 FPS) for smooth playback."""
-    mgr = DroidCamManager.get_instance()
+    """Stream active live camera or MP4-as-Live frames as multipart MJPEG (~20 FPS)."""
 
     def _frames():
-        last_ts = 0
+        last_key = None
         idle_ticks = 0
         while True:
+            mgr = LiveProcessingManager.get_instance().get_active_frame_source()
             jpeg_bytes, ts = mgr.get_latest_jpeg_with_ts(wait_timeout=0.05, max_age_ms=2500)
             if jpeg_bytes is None:
                 idle_ticks += 1
@@ -769,8 +774,9 @@ def live_stream_api(request):
                 time.sleep(0.05)
                 continue
             idle_ticks = 0
-            if ts != last_ts:
-                last_ts = ts
+            key = (id(mgr), ts)
+            if key != last_key:
+                last_key = key
                 header = (
                     b"--frame\r\n"
                     b"Content-Type: image/jpeg\r\n"
@@ -788,7 +794,7 @@ def live_stream_api(request):
 
 
 def live_status_api(request):
-    mgr = DroidCamManager.get_instance()
+    mgr = LiveProcessingManager.get_instance().get_active_frame_source()
     return JsonResponse(mgr.get_status())
 
 
@@ -809,13 +815,35 @@ def live_processing_api(request):
     if error:
         return error
     try:
+        source_type = data.get("source_type", "live")
+        if source_type not in ("live", "mp4"):
+            return JsonResponse({"error": "source_type must be 'live' or 'mp4'"}, status=400)
         scene_id = data.get("scene_config_id")
         if scene_id is not None and not isinstance(scene_id, str):
             return JsonResponse({"error": "scene_config_id must be a string"}, status=400)
+
+        if source_type == "mp4":
+            source_id, err = _parse_nonempty_str(data, "source_id", max_length=255)
+            if err:
+                return err
+            scene = SceneConfigRecord.objects.filter(
+                scene_id=scene_id, source_id=source_id
+            ).order_by("-version").first()
+            if not scene:
+                return JsonResponse({"error": "Không tìm thấy quy ước đường đã lưu cho video này"}, status=404)
+            return JsonResponse(
+                manager.start(scene, signal_config=None, source_mode="mp4", video_filename=source_id),
+                status=202,
+            )
+
         scene = SceneConfigRecord.objects.filter(scene_id=scene_id, source_id="live").order_by("-version").first()
         if not scene:
             return JsonResponse({"error": "Không tìm thấy quy ước camera đã lưu"}, status=404)
         return JsonResponse(manager.start(scene, data.get("signal")), status=202)
+    except PermissionError as exc:
+        return JsonResponse({"error": str(exc)}, status=403)
+    except Http404 as exc:
+        return JsonResponse({"error": str(exc)}, status=404)
     except (ValueError, TypeError, AttributeError) as exc:
         return JsonResponse({"error": str(exc)}, status=400)
 
@@ -836,4 +864,51 @@ def live_phase_api(request):
             return JsonResponse({"error": "Nhận diện trực tiếp chưa hoạt động"}, status=409)
         return JsonResponse(manager.get_status()["signal"])
     except (ValueError, TypeError, AttributeError) as exc:
+        return JsonResponse({"error": str(exc)}, status=400)
+
+
+@csrf_exempt
+def live_playback_api(request):
+    """Control MP4-as-Live playback: pause, resume, toggle_pause, restart, seek."""
+    if request.method != "POST":
+        return JsonResponse({"error": "POST required"}, status=405)
+    error = _require_local_control(request, require_json=True)
+    if error:
+        return error
+    data, error = _parse_json_object(request)
+    if error:
+        return error
+
+    manager = LiveProcessingManager.get_instance()
+    if manager.source_mode != "mp4" or not manager.is_running():
+        return JsonResponse({"error": "Chưa có video MP4 đang phát trực tiếp"}, status=409)
+
+    source = manager.get_active_frame_source()
+    action = data.get("action")
+    if not isinstance(action, str):
+        return JsonResponse({"error": "action must be a string"}, status=400)
+
+    try:
+        if action == "pause":
+            playback = source.pause()
+        elif action == "resume":
+            playback = source.resume()
+        elif action == "toggle_pause":
+            playback = source.toggle_pause()
+        elif action == "restart":
+            playback = source.restart()
+        elif action == "seek":
+            if "position_ms" not in data:
+                return JsonResponse({"error": "position_ms is required for seek"}, status=400)
+            pos_ms, err = _parse_int(data.get("position_ms"), 0, min_value=0)
+            if err:
+                return err
+            playback = source.seek(pos_ms)
+        else:
+            return JsonResponse(
+                {"error": "action must be 'pause', 'resume', 'toggle_pause', 'restart', or 'seek'"},
+                status=400,
+            )
+        return JsonResponse({"playback": playback})
+    except (RuntimeError, ValueError, TypeError) as exc:
         return JsonResponse({"error": str(exc)}, status=400)

@@ -32,4 +32,5 @@ urlpatterns = [
     path("api/live/status/", views.live_status_api, name="live_status"),
     path("api/live/processing/", views.live_processing_api, name="live_processing"),
     path("api/live/phase/", views.live_phase_api, name="live_phase"),
+    path("api/live/playback/", views.live_playback_api, name="live_playback"),
 ]

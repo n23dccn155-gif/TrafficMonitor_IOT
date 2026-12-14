@@ -169,10 +169,11 @@ class TrackFilter:
         self._spare_id = 1_000_000           # ID riêng khi ID của ByteTrack đã thuộc xe khác
         self._next_direct_id = 1
 
-    def clear(self):
+    def clear(self, reset_ids: bool = True):
         self._tracks.clear()
         self._alias.clear()
-        self._next_direct_id = 1
+        if reset_ids:
+            self._next_direct_id = 1
 
     def next_frame(self):
         """Gọi mỗi frame; quên các track đã mất lâu để bộ nhớ không tăng mãi."""

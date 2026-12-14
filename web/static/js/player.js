@@ -107,7 +107,8 @@ class VideoCanvasPlayer {
   _leadBbox(trk, frame) {
     const raw = trk?.bbox_xyxy;
     if (!Array.isArray(raw) || raw.length < 4) return raw;
-    if (!this.liveMode || (trk.observation_kind !== "detection" && trk.visual_tracked !== true) ||
+    if (!this.liveMode || frame?.paused || frame?.ended ||
+        (trk.observation_kind !== "detection" && trk.visual_tracked !== true) ||
         !Array.isArray(trk.velocity_px_per_ms)) {
       return [...raw];
     }
@@ -145,9 +146,13 @@ class VideoCanvasPlayer {
     if (this.liveMode && frame && this.liveFrame && frame.frame_index != null &&
         frame.frame_index === this.liveFrame.frame_index &&
         frame.segment_id === this.liveFrame.segment_id) return;
+    const prevSegmentId = this.liveFrame?.segment_id;
     this.liveFrame = frame;
     if (frame?.processing_size) this.processingSize = frame.processing_size;
     if (this.liveMode) {
+      if (frame?.segment_id != null && prevSegmentId != null && frame.segment_id !== prevSegmentId) {
+        this._liveDisplayBoxes.clear();
+      }
       const nowMs = Date.now();
       const nextIds = new Set();
       const frameW = (frame?.processing_size || this.processingSize || [640, 480])[0] || 640;
@@ -244,13 +249,14 @@ class VideoCanvasPlayer {
     this.video.currentTime = timestampMs / 1000.0;
   }
 
-  _violationsFor(track, nowMs) {
+  _violationsFor(track, nowMs, segmentId = null) {
     if (!track || track.track_source === "motion" || !this.violationEvents || !this.violationEvents.length) {
       return [];
     }
     const matched = this.violationEvents.filter((ev) =>
       ev.track_id === track.track_id &&
       ev.review_status !== "dismissed" &&
+      (!segmentId || !ev.segment_id || ev.segment_id === segmentId) &&
       (nowMs == null || nowMs >= ev.event_timestamp_ms)
     );
     if (!matched.length) return [];
@@ -396,7 +402,7 @@ class VideoCanvasPlayer {
       const bw = x2 - x1;
       const bh = y2 - y1;
 
-      const violations = this._violationsFor(trk, nowMs);
+      const violations = this._violationsFor(trk, nowMs, closestFrame?.segment_id);
 
       // Color and line width based on vehicle type or violation
       let color = "#3b82f6"; // blue

@@ -150,6 +150,13 @@
           <canvas id="overlayCanvas"></canvas>
         </div>
 
+        <div id="mp4PlaybackBar" class="mp4-playback-bar" style="display:none;">
+          <button id="mp4PlayPauseBtn" type="button" class="btn-outline mp4-ctrl-btn" onclick="app.toggleMp4Pause()">⏸ Tạm dừng</button>
+          <button id="mp4RestartBtn" type="button" class="btn-outline mp4-ctrl-btn" onclick="app.restartMp4Playback()">🔄 Phát lại</button>
+          <input id="mp4SeekSlider" type="range" class="mp4-seek-slider" min="0" max="1000" value="0" step="100" aria-label="Thanh trượt thời gian video">
+          <span id="mp4PlaybackTime" class="mp4-playback-time">00:00.0 / 00:00.0</span>
+        </div>
+
         <div class="viewport-bottom-bar">
           <div style="display:flex; align-items:center; gap:0.75rem;">
             <span id="monitoringStatusBadge" class="violation-badge badge-blue">Đang Giám Sát Tự Động</span>
