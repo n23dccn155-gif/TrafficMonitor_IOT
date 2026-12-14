@@ -17,6 +17,7 @@ urlpatterns = [
     path("api/tracking/runs/<str:run_id>/tracks/", views.track_window_api, name="track_window"),
     # Scene Config APIs
     path("api/scene-configs/", views.scene_configs_api, name="scene_configs"),
+    path("api/scene-configs/auto-detect/", views.scene_auto_detect_api, name="scene_auto_detect"),
     # Signal Timeline APIs
     path("api/signal-timelines/", views.signal_timelines_api, name="signal_timelines"),
     path("api/arduino/signal/", views.arduino_signal_api, name="arduino_signal"),

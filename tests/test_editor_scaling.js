@@ -24,7 +24,7 @@ global.document = {
   getElementById(id) {
     if (id === "editorCanvas") return canvas;
     if (!elements.has(id)) {
-      elements.set(id, { id, innerHTML: "", textContent: "", style: {}, children: [], appendChild(c) { this.children.push(c); } });
+      elements.set(id, { id, innerHTML: "", textContent: "", style: {}, classList: { toggle() {}, add() {}, remove() {} }, children: [], appendChild(c) { this.children.push(c); } });
     }
     return elements.get(id);
   },
@@ -132,4 +132,62 @@ nextImageInstance.onload();
 const dirAfter = editor.geometry.roads.A.direction_regions[0].allowed_direction;
 assert.ok(Math.abs(dirAfter[0] - dirBefore[0]) > 0.1, "allowed_direction should recompute on aspect ratio change");
 
-console.log("editor geometry scaling across snapshot and preset resolutions OK");
+// Auto-detect 4-corner mode: 4th click sends POST /api/scene-configs/auto-detect/, loads 8 parts,
+// and strictly derives 4 direction_regions + intersection_polygon with zero errors.
+editor.clearAll();
+editor.referenceSize = [800, 600];
+editor.snapshotImage = { naturalWidth: 800, naturalHeight: 600 };
+let autoDetectPayload = null;
+global.fetch = async (url, opts) => {
+  assert.equal(url, "/api/scene-configs/auto-detect/");
+  autoDetectPayload = JSON.parse(opts.body);
+  return {
+    ok: true,
+    async json() {
+      return {
+        scene: {
+          reference_size: [800, 600],
+          roads: {
+            A: {
+              name: "Đường A", signal_group: "A",
+              road_polygon: [[300, 60], [500, 60], [540, 540], [260, 540]],
+              center_boundary: [[400, 75], [400, 525]],
+              direction_regions: [],
+              stop_lines: [
+                { id: "stop_A1", direction_region_id: "A1", line: [[300, 220], [390, 220]] },
+                { id: "stop_A2", direction_region_id: "A2", line: [[410, 380], [505, 380]] },
+              ],
+            },
+            B: {
+              name: "Đường B", signal_group: "B",
+              road_polygon: [[120, 220], [680, 220], [700, 380], [100, 380]],
+              center_boundary: [[135, 300], [665, 300]],
+              direction_regions: [],
+              stop_lines: [
+                { id: "stop_B1", direction_region_id: "B1", line: [[290, 310], [290, 370]] },
+                { id: "stop_B2", direction_region_id: "B2", line: [[510, 230], [510, 290]] },
+              ],
+            },
+          },
+          intersection_polygon: [],
+        },
+        diagnostics: { elapsed_ms: 42, detected_centerlines: { A: true, B: true }, detected_stop_lines: { stop_A1: true, stop_A2: true, stop_B1: true, stop_B2: true } },
+      };
+    },
+  };
+};
+
+editor.startAutoDetectMode();
+assert.equal(editor.currentTool, "auto_4_corners");
+for (const [cx, cy] of [[160, 60], [640, 60], [720, 540], [80, 540]]) {
+  editor._handleCanvasClick({ clientX: cx, clientY: cy });
+}
+Promise.resolve().then(() => new Promise((r) => setTimeout(r, 10))).then(() => {
+  assert.ok(autoDetectPayload && autoDetectPayload.corners.length === 4, "4th click should call auto-detect API");
+  const strictRes = editor._recomputeDerivedGeometry(true);
+  assert.equal(strictRes.errors.length, 0);
+  assert.equal(editor.geometry.roads.A.direction_regions.length, 2);
+  assert.equal(editor.geometry.roads.B.direction_regions.length, 2);
+  assert.ok(editor.geometry.intersection_polygon.length >= 4);
+  console.log("editor geometry scaling across snapshot and preset resolutions OK");
+});
