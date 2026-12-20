@@ -884,3 +884,44 @@ def test_live_vetoes_non_vehicle_objects_and_flat_phone_while_keeping_real_cars(
         manager._model, manager._model_error, manager._model_backend = prev[0], prev[1], prev[2]
         if not prev[3]:
             manager._model_ready.clear()
+
+
+@pytest.mark.django_db
+def test_live_worker_uses_ground_point_not_bbox_center():
+    """Live RuleEngine must evaluate ground_point_xy (Method 1) without bbox_center fallback."""
+    scene = SceneConfigRecord.objects.create(
+        scene_id="live_gp_cfg",
+        version=1,
+        source_id="live",
+        data_json={
+            "scene_id": "live_gp_cfg",
+            "version": 1,
+            "source_id": "live",
+            "reference_size": [640, 480],
+            "intersection_polygon": [],
+            "roads": {},
+        },
+    )
+    captured_kwargs = {}
+    orig_init = RuleEngine.__init__
+
+    def spy_init(self, *args, **kwargs):
+        captured_kwargs.update(kwargs)
+        return orig_init(self, *args, **kwargs)
+
+    stop_event = threading.Event()
+    stop_event.set()
+    manager = LiveProcessingManager()
+    manager._model = None
+    manager._model_ready.set()
+    timeline = SignalTimeline(timeline_id="tl_gp", version=1, video_id="live", mode="live", changes=[])
+    fake_camera = SimpleNamespace(get_status=lambda: {"connected": True})
+
+    with patch.object(RuleEngine, "__init__", spy_init):
+        manager._worker("run_gp_check", scene, fake_camera, timeline, stop_event)
+
+    assert captured_kwargs["wrong_way_use_bbox_center"] is False
+    assert captured_kwargs["wrong_way_center_fallback"] is False
+    assert captured_kwargs["lane_use_bbox_center"] is False
+    assert captured_kwargs["lane_center_fallback"] is False
+

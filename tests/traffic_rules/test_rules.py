@@ -1126,3 +1126,117 @@ def test_red_light_composite_independent_phases(sample_scene):
     for red_phase in ("ALL_RED", "ALL_RED_AFTER_A", "ALL_RED_AFTER_B", "B_GREEN", "B_YELLOW"):
         assert run_crossing_a(red_phase) == ["red_light"], f"{red_phase} must flag Road A"
 
+
+def test_ground_point_prevents_tall_vehicle_false_violations():
+    """Method 1: tall vehicle whose upper body/bbox_center occludes the centerline must not
+    be falsely flagged as lane_encroachment or wrong_way while its ground_point_xy stays in-lane.
+    """
+    road_b_scene = SceneConfig.from_dict({
+        "scene_id": "tall_veh_scene",
+        "version": 1,
+        "source_id": "live",
+        "reference_size": [1000, 1000],
+        "reference_frame_ms": 0,
+        "intersection_polygon": [],
+        "roads": {
+            "B": {
+                "name": "Đường B",
+                "signal_group": "B",
+                "center_boundary": [[0, 500], [1000, 500]],
+                "direction_regions": [
+                    {
+                        "id": "B2",
+                        "name": "Làn B2 (phải sang trái)",
+                        "polygon": [[0, 380], [1000, 380], [1000, 500], [0, 500]],
+                        "allowed_direction": [-1, 0],
+                    },
+                    {
+                        "id": "B1",
+                        "name": "Làn B1 (trái sang phải)",
+                        "polygon": [[0, 500], [1000, 500], [1000, 620], [0, 620]],
+                        "allowed_direction": [1, 0],
+                    },
+                ],
+                "stop_lines": [],
+            }
+        },
+    })
+
+    engine = RuleEngine(
+        scene=road_b_scene,
+        timeline=None,
+        rule_run_id="gp_tall_veh",
+        wrong_way_min_frames=2,
+        wrong_way_min_displacement_px=16.0,
+        wrong_way_angle_threshold_deg=115.0,
+        wrong_way_max_gap_ms=2000,
+        wrong_way_center_fallback=False,
+        wrong_way_region_hysteresis_px=2.0,
+        wrong_way_min_center_displacement_px=14.0,
+        wrong_way_max_stationary_iou=0.82,
+        wrong_way_instant_displacement_px=18.0,
+        wrong_way_use_bbox_center=False,
+        lane_min_frames=2,
+        lane_buffer_distance_px=5.0,
+        lane_max_gap_ms=2000,
+        lane_center_fallback=False,
+        lane_min_center_displacement_px=12.0,
+        lane_max_stationary_iou=0.84,
+        lane_use_bbox_center=False,
+        lane_instant_crossing_buffer_px=5.0,
+    )
+
+    # 1) Tall bus moving legally right in B1 (y in [500, 620]):
+    #    ground_point y2=570 is well inside B1, while bbox_center cy=480 is 20px inside B2!
+    for idx, x in enumerate((50, 90, 130, 170, 210)):
+        events = engine.process_frame(TrackFrame("CAM_01", idx, idx * 100, [1000, 1000], [
+            TrackObservation(
+                track_id=1,
+                vehicle_type="bus",
+                bbox_xyxy=[x, 390, x + 120, 570],
+                ground_point_xy=[x + 60, 570],
+            ),
+        ]))
+        assert events == [], f"Tall legal bus must not trigger violations at frame {idx}: {events}"
+
+    # 2) Tall truck whose ground_point grazes just outside outer curb (y2=625 > 620)
+    #    while bbox_center cy=480 falls inside B2: center_fallback=False must NOT report B2 wrong_way!
+    for idx, x in enumerate((50, 95, 140, 185)):
+        events = engine.process_frame(TrackFrame("CAM_01", 10 + idx, (10 + idx) * 100, [1000, 1000], [
+            TrackObservation(
+                track_id=2,
+                vehicle_type="truck",
+                bbox_xyxy=[x, 335, x + 120, 625],
+                ground_point_xy=[x + 60, 625],
+            ),
+        ]))
+        assert events == [], f"Curb-grazing tall truck must not fall back into B2: {events}"
+
+    # 3) Vehicle genuinely crosses centerline with its ground_point_xy into B2 while heading right -> fires!
+    fired = []
+    for idx, (x, y2) in enumerate(((100, 540), (140, 480), (185, 470))):
+        fired.extend(engine.process_frame(TrackFrame("CAM_01", 20 + idx, (20 + idx) * 100, [1000, 1000], [
+            TrackObservation(
+                track_id=3,
+                vehicle_type="car",
+                bbox_xyxy=[x - 40, y2 - 60, x + 40, y2],
+                ground_point_xy=[x, y2],
+            ),
+        ])))
+    fired_types = {e.rule_type for e in fired}
+    assert "lane_encroachment" in fired_types
+    assert "wrong_way" in fired_types
+
+    # 4) Parked car near centerline with bottom-edge jitter (IoU >= 0.85) -> 0 violations
+    for idx, y2 in enumerate((506, 494, 505, 493)):
+        events = engine.process_frame(TrackFrame("CAM_01", 30 + idx, (30 + idx) * 100, [1000, 1000], [
+            TrackObservation(
+                track_id=4,
+                vehicle_type="car",
+                bbox_xyxy=[300, 380, 380, y2],
+                ground_point_xy=[340, y2],
+            ),
+        ]))
+        assert events == [], f"Stationary bottom-edge jitter must not trigger violation: {events}"
+
+
