@@ -546,7 +546,16 @@ def test_live_get_status_advances_timer_directly():
     manager.timeline = SignalTimeline(timeline_id="t_adv", version=1, video_id="live", mode="live", changes=[])
     manager.signal_timer = LiveSignalTimer(
         manager.timeline,
-        {"mode": "timed", "a_green": 5, "a_yellow": 2, "b_green": 5, "b_yellow": 2},
+        {
+            "mode": "timed",
+            "apply_mode": "immediate",
+            "phases": [
+                {"id": "A", "green": 5, "yellow": 2, "allRedAfter": 0},
+                {"id": "B", "green": 5, "yellow": 2, "allRedAfter": 0},
+            ],
+            "green_a": 5, "yellow_a": 2, "all_red_after_a": 0,
+            "green_b": 5, "yellow_b": 2, "all_red_after_b": 0,
+        },
         now_ms=0,
     )
     status = manager.get_status()

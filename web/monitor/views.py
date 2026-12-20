@@ -35,7 +35,7 @@ from .models import (
 )
 from .services.droidcam_service import DroidCamManager
 from .services.arduino_signal_service import ArduinoSignalService
-from .services.live_signal_timer import MANUAL_PHASES
+from .services.live_signal_timer import AUTO_COMMAND_ORDER, DURATION_LIMITS, MANUAL_PHASES
 from .services.evidence_service import create_violation_evidence
 from .services.job_service import JobManager
 from .services.live_processing_service import LiveProcessingManager
@@ -499,16 +499,23 @@ def arduino_signal_api(request):
             elif action == "disconnect":
                 result = service.disconnect()
             elif action == "auto":
+                for bad_key in ("red_a", "red_b", "a_red", "b_red", "redA", "redB"):
+                    if bad_key in data:
+                        raise ValueError(f"{bad_key} is auto-computed and cannot be configured independently")
                 values = []
-                for name, lower, upper in (
-                    ("a_green", 3, 120), ("a_yellow", 1, 10),
-                    ("b_green", 3, 120), ("b_yellow", 1, 10),
-                ):
+                for name in AUTO_COMMAND_ORDER:
+                    lower, upper = DURATION_LIMITS[name]
                     value = data.get(name)
                     if type(value) is not int or not lower <= value <= upper:
                         raise ValueError(f"{name} must be between {lower} and {upper}")
                     values.append(value)
-                result = service.command("AUTO " + " ".join(map(str, values)))
+                apply_mode = data.get("apply_mode", "next_cycle")
+                mode_tokens = {"next_cycle": "CYCLE", "immediate": "NOW", "restart": "RESET"}
+                if apply_mode not in mode_tokens:
+                    raise ValueError("apply_mode must be 'next_cycle', 'immediate', or 'restart'")
+                result = service.command(
+                    "AUTO " + " ".join(map(str, values)) + " " + mode_tokens[apply_mode]
+                )
             elif action == "manual":
                 phase = data.get("phase")
                 if phase not in MANUAL_PHASES:

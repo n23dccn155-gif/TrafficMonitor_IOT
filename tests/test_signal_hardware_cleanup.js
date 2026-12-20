@@ -55,7 +55,10 @@ global.fetch = async (url, options) => {
       ok: true,
       json: async () => ({
         connected: true, port: "COM7", phase: "ALL_YELLOW", remaining_ms: 0,
-        mode: "manual", a_green: 5, a_yellow: 2, b_green: 5, b_yellow: 2,
+        a_remaining_ms: 0, b_remaining_ms: 0,
+        mode: "manual", green_a: 15, yellow_a: 3, all_red_after_a: 2,
+        green_b: 15, yellow_b: 3, all_red_after_b: 2,
+        red_a: 22, red_b: 22, total_cycle_sec: 40, has_pending: false,
       }),
     };
   }
@@ -135,8 +138,11 @@ async function main() {
       ok: true,
       json: async () => ({
         connected: true, port: "COM9", phase: "A_GREEN", remaining_ms: 15000,
-        mode: "auto", a_green: panel.aGreenSec, a_yellow: panel.aYellowSec,
-        b_green: panel.bGreenSec, b_yellow: panel.bYellowSec,
+        a_remaining_ms: 15000, b_remaining_ms: 18000,
+        mode: "auto", green_a: panel.greenA, yellow_a: panel.yellowA, all_red_after_a: panel.allRedAfterA,
+        green_b: panel.greenB, yellow_b: panel.yellowB, all_red_after_b: panel.allRedAfterB,
+        red_a: panel.derivedRedA, red_b: panel.derivedRedB, total_cycle_sec: panel.derivedTotalCycle,
+        has_pending: false,
       }),
     };
   };

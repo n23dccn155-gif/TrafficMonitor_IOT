@@ -77,7 +77,7 @@ player.setLiveFrame({
     bbox_xyxy: [32, 24, 64, 48], ground_point_xy: [48, 48],
   }],
 });
-assert.ok(labels.some((label) => label.includes("ID:99 car")));
+assert.ok(labels.some((label) => label === "ID:99"));
 assert.ok(setDashCalls.every((dash) => dash.length === 0));
 player.setLiveFrame({
   frame_index: 9, segment_id: "seg0", processing_size: [320, 240],
@@ -136,7 +136,7 @@ const labelsBeforeHide = labels.length;
 player.setShowSceneOverlay(false);
 assert.equal(strokes.length, strokesBeforeHide, "hidden scene overlay must not draw road/center/stop/intersection strokes");
 assert.equal(boxes.length, boxesBeforeHide + 1, "vehicle bbox must still draw when scene overlay is hidden");
-assert.ok(labels.slice(labelsBeforeHide).some((label) => label.includes("ID:7 car")));
+assert.ok(labels.slice(labelsBeforeHide).some((label) => label === "ID:7"));
 
 const strokesBeforeShow = strokes.length;
 player.setShowSceneOverlay(true);

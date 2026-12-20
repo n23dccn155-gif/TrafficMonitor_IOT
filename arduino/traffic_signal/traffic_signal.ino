@@ -1,100 +1,333 @@
 // TrafficMonitor IoT: Uno R3, USB Serial at 9600 baud.
+// Single-Axis 6-State FSM (1 central millis() clock; never concurrent greens in AUTO).
 // A: red D2, yellow D3, green D4. B: red D5, yellow D6, green D7.
-// Commands: STATUS, AUTO <aGreen> <aYellow> <bGreen> <bYellow>,
-//           MANUAL <A_GREEN|A_YELLOW|B_GREEN|B_YELLOW|ALL_YELLOW|ALL_RED>.
-// Response: STATE <phase> <remaining_ms> <aGreen> <aYellow> <bGreen> <bYellow> <mode>
+// Commands:
+//   STATUS
+//   AUTO <greenA> <yellowA> <allRedAfterA> <greenB> <yellowB> <allRedAfterB> [CYCLE|NOW|RESET]
+//   MANUAL <A_GREEN|A_YELLOW|ALL_RED_AFTER_A|B_GREEN|B_YELLOW|ALL_RED_AFTER_B|ALL_RED|ALL_YELLOW>
+// Response (12 tokens):
+//   STATE <phase> <a_rem_ms> <b_rem_ms> <greenA> <yellowA> <allRedAfterA> <greenB> <yellowB> <allRedAfterB> <mode> <pending>
 #include <stdio.h>
 #include <string.h>
 
 const byte pins[] = {2, 3, 4, 5, 6, 7};
-const char *phases[] = {"A_GREEN", "A_YELLOW", "B_GREEN", "B_YELLOW", "ALL_RED", "ALL_YELLOW"};
-enum Phase { A_GREEN, A_YELLOW, B_GREEN, B_YELLOW, ALL_RED, ALL_YELLOW };
-Phase phase = ALL_RED;
+const char *phases[] = {
+  "A_GREEN", "A_YELLOW", "ALL_RED_AFTER_A",
+  "B_GREEN", "B_YELLOW", "ALL_RED_AFTER_B",
+  "ALL_RED", "ALL_YELLOW"
+};
+enum Phase {
+  A_GREEN, A_YELLOW, ALL_RED_AFTER_A,
+  B_GREEN, B_YELLOW, ALL_RED_AFTER_B,
+  ALL_RED, ALL_YELLOW
+};
+enum RoadColor { COLOR_RED, COLOR_YELLOW, COLOR_GREEN };
+const byte PHASE_COUNT = 8;
+
+struct SignalCfg {
+  unsigned int greenA;
+  unsigned int yellowA;
+  unsigned int allRedAfterA;
+  unsigned int greenB;
+  unsigned int yellowB;
+  unsigned int allRedAfterB;
+};
+
+struct FsmStep {
+  Phase phase;
+  byte roadIndex; // 0 = A, 1 = B
+  RoadColor color;
+  unsigned long startMs;
+  unsigned long endMs;
+  unsigned long durationMs;
+};
+
+SignalCfg activeCfg = {15, 3, 2, 15, 3, 2}; // Standalone default: 40s cycle
+SignalCfg pendingCfg = {15, 3, 2, 15, 3, 2};
+bool hasPendingCfg = false;
+
+FsmStep steps[6];
+byte stepCount = 0;
+byte currentStepIdx = 0;
+unsigned long totalCycleMs = 40000UL;
+unsigned long greenStartMs[2] = {0UL, 20000UL};
+unsigned long cycleStartMs = 0UL;
+unsigned long stepEndMs = 0UL;
+
+Phase phase = A_GREEN;
 Phase pendingPhase = ALL_RED;
-bool automatic = true;  // Start the original 5s green / 2s yellow cycle without the web.
+bool automatic = true;
 bool transitioning = false;
-unsigned long phaseStarted = 0;
-unsigned long durations[] = {5000, 2000, 5000, 2000};
-const unsigned long clearanceMs = 500;
-const unsigned long yellowFlashMs = 500;
-char command[80];
+unsigned long phaseStarted = 0UL;
+
+const unsigned long clearanceMs = 500UL;
+const unsigned long yellowFlashMs = 500UL;
+char command[96];
 byte commandLength = 0;
 bool lineOverflow = false;
 bool lastYellowFlashOn = false;
 
-void showPhase(Phase next) {
-  // Turn every lamp off before enabling the requested pair.
-  for (byte i = 0; i < 6; ++i) digitalWrite(pins[i], LOW);
-  phase = next;
-  phaseStarted = millis();
-  if (next == A_GREEN) { digitalWrite(4, HIGH); digitalWrite(5, HIGH); }
-  if (next == A_YELLOW) { digitalWrite(3, HIGH); digitalWrite(5, HIGH); }
-  if (next == B_GREEN) { digitalWrite(2, HIGH); digitalWrite(7, HIGH); }
-  if (next == B_YELLOW) { digitalWrite(2, HIGH); digitalWrite(6, HIGH); }
-  if (next == ALL_RED) { digitalWrite(2, HIGH); digitalWrite(5, HIGH); }
-  if (next == ALL_YELLOW) { digitalWrite(3, HIGH); digitalWrite(6, HIGH); lastYellowFlashOn = true; }
-  else { lastYellowFlashOn = false; }
+void roadsForPhase(Phase p, RoadColor &a, RoadColor &b) {
+  switch (p) {
+    case A_GREEN: a = COLOR_GREEN; b = COLOR_RED; break;
+    case A_YELLOW: a = COLOR_YELLOW; b = COLOR_RED; break;
+    case B_GREEN: a = COLOR_RED; b = COLOR_GREEN; break;
+    case B_YELLOW: a = COLOR_RED; b = COLOR_YELLOW; break;
+    case ALL_YELLOW: a = COLOR_YELLOW; b = COLOR_YELLOW; break;
+    case ALL_RED_AFTER_A:
+    case ALL_RED_AFTER_B:
+    case ALL_RED:
+    default: a = COLOR_RED; b = COLOR_RED; break;
+  }
 }
 
-void requestPhase(Phase next) {
+void applyRoadLamps(RoadColor a, RoadColor b, bool flashingAllYellow) {
+  for (byte i = 0; i < 6; ++i) digitalWrite(pins[i], LOW);
+  if (a == COLOR_RED) digitalWrite(2, HIGH);
+  else if (a == COLOR_YELLOW) digitalWrite(3, HIGH);
+  else digitalWrite(4, HIGH);
+
+  if (b == COLOR_RED) digitalWrite(5, HIGH);
+  else if (b == COLOR_YELLOW) digitalWrite(6, HIGH);
+  else digitalWrite(7, HIGH);
+
+  lastYellowFlashOn = flashingAllYellow;
+}
+
+void showPhase(Phase next, unsigned long now) {
+  RoadColor a, b;
+  roadsForPhase(next, a, b);
+  phase = next;
+  phaseStarted = now;
+  applyRoadLamps(a, b, next == ALL_YELLOW);
+}
+
+void buildSteps(const SignalCfg &cfg) {
+  unsigned long cursor = 0UL;
+  stepCount = 0;
+
+  greenStartMs[0] = cursor;
+  unsigned long d = (unsigned long)cfg.greenA * 1000UL;
+  steps[stepCount++] = {A_GREEN, 0, COLOR_GREEN, cursor, cursor + d, d};
+  cursor += d;
+
+  d = (unsigned long)cfg.yellowA * 1000UL;
+  steps[stepCount++] = {A_YELLOW, 0, COLOR_YELLOW, cursor, cursor + d, d};
+  cursor += d;
+
+  if (cfg.allRedAfterA > 0) {
+    d = (unsigned long)cfg.allRedAfterA * 1000UL;
+    steps[stepCount++] = {ALL_RED_AFTER_A, 0, COLOR_RED, cursor, cursor + d, d};
+    cursor += d;
+  }
+
+  greenStartMs[1] = cursor;
+  d = (unsigned long)cfg.greenB * 1000UL;
+  steps[stepCount++] = {B_GREEN, 1, COLOR_GREEN, cursor, cursor + d, d};
+  cursor += d;
+
+  d = (unsigned long)cfg.yellowB * 1000UL;
+  steps[stepCount++] = {B_YELLOW, 1, COLOR_YELLOW, cursor, cursor + d, d};
+  cursor += d;
+
+  if (cfg.allRedAfterB > 0) {
+    d = (unsigned long)cfg.allRedAfterB * 1000UL;
+    steps[stepCount++] = {ALL_RED_AFTER_B, 1, COLOR_RED, cursor, cursor + d, d};
+    cursor += d;
+  }
+
+  totalCycleMs = cursor;
+}
+
+void advanceFsm(unsigned long now) {
+  if (!automatic || transitioning || stepCount == 0) return;
+  bool changed = false;
+  // Compare with signed difference so millis() wrap-around remains safe.
+  while ((long)(now - stepEndMs) >= 0) {
+    unsigned long boundary = stepEndMs;
+    if (currentStepIdx + 1 < stepCount) {
+      currentStepIdx++;
+    } else {
+      // End of cycle: seamlessly apply pendingCfg if queued.
+      if (hasPendingCfg) {
+        activeCfg = pendingCfg;
+        hasPendingCfg = false;
+        buildSteps(activeCfg);
+      }
+      currentStepIdx = 0;
+      cycleStartMs = boundary;
+    }
+    stepEndMs = boundary + steps[currentStepIdx].durationMs;
+    changed = true;
+  }
+  if (changed && steps[currentStepIdx].phase != phase) {
+    showPhase(steps[currentStepIdx].phase, now);
+  }
+}
+
+enum AutoApplyMode { APPLY_CYCLE, APPLY_NOW, APPLY_RESET };
+
+void applyAutoConfig(const SignalCfg &cfg, AutoApplyMode mode, unsigned long now) {
+  if (automatic && !transitioning) {
+    advanceFsm(now);
+  }
+  if (automatic && !transitioning && mode == APPLY_CYCLE) {
+    pendingCfg = cfg;
+    hasPendingCfg = true;
+    return;
+  }
+
+  bool wasAuto = automatic && !transitioning && stepCount > 0;
+  Phase prevPhase = phase;
+  unsigned long prevElapsedInStep = 0UL;
+  if (wasAuto) {
+    unsigned long prevStart = cycleStartMs + steps[currentStepIdx].startMs;
+    prevElapsedInStep = now - prevStart;
+  }
+
+  activeCfg = cfg;
+  hasPendingCfg = false;
+  automatic = true;
+  transitioning = false;
+  buildSteps(activeCfg);
+
+  if (!wasAuto || mode == APPLY_RESET || mode == APPLY_CYCLE) {
+    currentStepIdx = 0;
+    cycleStartMs = now;
+    stepEndMs = now + steps[0].durationMs;
+    showPhase(steps[0].phase, now);
+    return;
+  }
+
+  // Immediate safe resume: keep same FSM state if possible (clamp elapsed),
+  // or advance cleanly in FSM order (never jump A_GREEN -> B_GREEN).
+  byte targetIdx = 0;
+  unsigned long clampedElapsed = 0UL;
+  bool found = false;
+  for (byte i = 0; i < stepCount; ++i) {
+    if (steps[i].phase == prevPhase) {
+      found = true;
+      if (prevElapsedInStep < steps[i].durationMs) {
+        targetIdx = i;
+        clampedElapsed = prevElapsedInStep;
+      } else {
+        targetIdx = (i + 1) % stepCount;
+        clampedElapsed = 0UL;
+      }
+      break;
+    }
+  }
+  if (!found && prevPhase == ALL_RED_AFTER_A) {
+    for (byte i = 0; i < stepCount; ++i) {
+      if (steps[i].phase == B_GREEN) { targetIdx = i; break; }
+    }
+  } else if (!found && prevPhase == ALL_RED_AFTER_B) {
+    targetIdx = 0;
+  }
+
+  currentStepIdx = targetIdx;
+  cycleStartMs = now - (steps[targetIdx].startMs + clampedElapsed);
+  stepEndMs = cycleStartMs + steps[targetIdx].endMs;
+  showPhase(steps[targetIdx].phase, now);
+}
+
+void requestManualPhase(Phase next, unsigned long now) {
   bool crossing = (phase == A_GREEN || phase == A_YELLOW) &&
                   (next == B_GREEN || next == B_YELLOW);
   crossing |= (phase == B_GREEN || phase == B_YELLOW) &&
               (next == A_GREEN || next == A_YELLOW);
-  // In server-driven MANUAL mode the seamless A_YELLOW -> B_GREEN /
-  // B_YELLOW -> A_GREEN handover matches LiveSignalTimer (no extra 500ms
-  // ALL_RED). AUTO and direct green<->green jumps keep the clearance.
-  bool manualYellowToGreen = !automatic &&
-      ((phase == A_YELLOW && next == B_GREEN) || (phase == B_YELLOW && next == A_GREEN));
-  if (crossing && !manualYellowToGreen) {
+  bool yellowToGreen =
+      (phase == A_YELLOW && next == B_GREEN) || (phase == B_YELLOW && next == A_GREEN);
+
+  hasPendingCfg = false;
+  if (crossing && !yellowToGreen) {
     pendingPhase = next;
     transitioning = true;
-    showPhase(ALL_RED);
+    showPhase(ALL_RED, now);
   } else {
     transitioning = false;
-    showPhase(next);
+    showPhase(next, now);
   }
 }
 
-void reportState() {
-  unsigned long remaining = 0;
+unsigned long remainingRoadMs(byte roadIdx, unsigned long elapsed) {
+  const FsmStep &cur = steps[currentStepIdx];
+  if (cur.roadIndex == roadIdx && (cur.color == COLOR_GREEN || cur.color == COLOR_YELLOW)) {
+    return cur.endMs > elapsed ? cur.endMs - elapsed : 0UL;
+  }
+  unsigned long target = greenStartMs[roadIdx];
+  unsigned long rem = (target >= elapsed)
+      ? (target - elapsed)
+      : (totalCycleMs - (elapsed - target));
+  return rem == 0UL ? totalCycleMs : rem;
+}
+
+void reportState(unsigned long now) {
+  unsigned long aRem = 0UL;
+  unsigned long bRem = 0UL;
   if (transitioning) {
-    unsigned long elapsed = millis() - phaseStarted;
-    remaining = elapsed >= clearanceMs ? 0 : clearanceMs - elapsed;
-  } else if (automatic && phase != ALL_RED && phase != ALL_YELLOW) {
-    unsigned long elapsed = millis() - phaseStarted;
-    remaining = elapsed >= durations[phase] ? 0 : durations[phase] - elapsed;
+    unsigned long el = now - phaseStarted;
+    unsigned long rem = el >= clearanceMs ? 0UL : clearanceMs - el;
+    aRem = rem;
+    bRem = rem;
+  } else if (automatic) {
+    advanceFsm(now);
+    unsigned long elapsed = (now - cycleStartMs) % totalCycleMs;
+    aRem = remainingRoadMs(0, elapsed);
+    bRem = remainingRoadMs(1, elapsed);
   }
   Serial.print(F("STATE "));
   Serial.print(phases[phase]); Serial.print(' ');
-  Serial.print(remaining);
-  for (byte i = 0; i < 4; ++i) { Serial.print(' '); Serial.print(durations[i] / 1000); }
-  Serial.print(' '); Serial.println(automatic ? F("AUTO") : F("MANUAL"));
+  Serial.print(aRem); Serial.print(' ');
+  Serial.print(bRem); Serial.print(' ');
+  Serial.print(activeCfg.greenA); Serial.print(' ');
+  Serial.print(activeCfg.yellowA); Serial.print(' ');
+  Serial.print(activeCfg.allRedAfterA); Serial.print(' ');
+  Serial.print(activeCfg.greenB); Serial.print(' ');
+  Serial.print(activeCfg.yellowB); Serial.print(' ');
+  Serial.print(activeCfg.allRedAfterB); Serial.print(' ');
+  Serial.print(automatic ? F("AUTO ") : F("MANUAL "));
+  Serial.println(hasPendingCfg ? '1' : '0');
 }
 
 void handleCommand(char *line) {
-  if (strcmp(line, "STATUS") == 0) { reportState(); return; }
-  unsigned int ag, ay, bg, by;
+  unsigned long now = millis();
+  if (strcmp(line, "STATUS") == 0) { reportState(now); return; }
+
+  unsigned int gA, yA, arA, gB, yB, arB;
+  char modeBuf[12];
   char extra;
-  if (strchr(line, '-') == NULL &&
-      sscanf(line, "AUTO %u %u %u %u %c", &ag, &ay, &bg, &by, &extra) == 4 &&
-      ag >= 3 && ag <= 120 && bg >= 3 && bg <= 120 &&
-      ay >= 1 && ay <= 10 && by >= 1 && by <= 10) {
-    durations[0] = (unsigned long)ag * 1000;
-    durations[1] = (unsigned long)ay * 1000;
-    durations[2] = (unsigned long)bg * 1000;
-    durations[3] = (unsigned long)by * 1000;
-    automatic = true;
-    requestPhase(A_GREEN);
-    reportState();
-    return;
+  if (strchr(line, '-') == NULL) {
+    int count = sscanf(
+      line, "AUTO %u %u %u %u %u %u %11s %c",
+      &gA, &yA, &arA, &gB, &yB, &arB, modeBuf, &extra
+    );
+    bool validMode = (count == 6) ||
+                     (count == 7 && (strcmp(modeBuf, "CYCLE") == 0 ||
+                                     strcmp(modeBuf, "NOW") == 0 ||
+                                     strcmp(modeBuf, "RESET") == 0));
+    if (validMode &&
+        gA >= 1 && gA <= 300 && gB >= 1 && gB <= 300 &&
+        yA >= 1 && yA <= 30 && yB >= 1 && yB <= 30 &&
+        arA <= 60 && arB <= 60) {
+      AutoApplyMode applyMode = APPLY_CYCLE;
+      if (count == 7) {
+        if (strcmp(modeBuf, "NOW") == 0) applyMode = APPLY_NOW;
+        else if (strcmp(modeBuf, "RESET") == 0) applyMode = APPLY_RESET;
+      }
+      SignalCfg cfg = {gA, yA, arA, gB, yB, arB};
+      applyAutoConfig(cfg, applyMode, now);
+      reportState(now);
+      return;
+    }
   }
+
   if (strncmp(line, "MANUAL ", 7) == 0) {
-    for (byte i = 0; i < 6; ++i) {
+    for (byte i = 0; i < PHASE_COUNT; ++i) {
       if (strcmp(line + 7, phases[i]) == 0) {
         automatic = false;
-        requestPhase((Phase)i);
-        reportState();
+        requestManualPhase((Phase)i, now);
+        reportState(now);
         return;
       }
     }
@@ -104,7 +337,12 @@ void handleCommand(char *line) {
 
 void setup() {
   for (byte i = 0; i < 6; ++i) { pinMode(pins[i], OUTPUT); digitalWrite(pins[i], LOW); }
-  showPhase(A_GREEN);
+  unsigned long now = millis();
+  buildSteps(activeCfg);
+  currentStepIdx = 0;
+  cycleStartMs = now;
+  stepEndMs = now + steps[0].durationMs;
+  showPhase(steps[0].phase, now);
   Serial.begin(9600);
 }
 
@@ -120,7 +358,7 @@ void loop() {
       lineOverflow = false;
       commandLength = 0;
     } else if (lineOverflow) {
-      // Already reported; drop characters until the line terminator resyncs us.
+      // Drop characters until newline resyncs.
     } else if (commandLength < sizeof(command) - 1) {
       command[commandLength++] = c;
     } else {
@@ -129,8 +367,9 @@ void loop() {
       Serial.println(F("ERROR command_too_long"));
     }
   }
-  unsigned long elapsed = millis() - phaseStarted;
+  unsigned long now = millis();
   if (phase == ALL_YELLOW && !transitioning) {
+    unsigned long elapsed = now - phaseStarted;
     bool lampsOn = (elapsed / yellowFlashMs) % 2 == 0;
     if (lampsOn != lastYellowFlashOn) {
       digitalWrite(3, lampsOn ? HIGH : LOW);
@@ -138,10 +377,10 @@ void loop() {
       lastYellowFlashOn = lampsOn;
     }
   }
-  if (transitioning && elapsed >= clearanceMs) {
+  if (transitioning && (long)(now - (phaseStarted + clearanceMs)) >= 0) {
     transitioning = false;
-    showPhase(pendingPhase);
-  } else if (automatic && !transitioning && phase != ALL_RED && phase != ALL_YELLOW && elapsed >= durations[phase]) {
-    requestPhase((Phase)((phase + 1) % 4));
+    showPhase(pendingPhase, now);
+  } else if (automatic && !transitioning) {
+    advanceFsm(now);
   }
 }

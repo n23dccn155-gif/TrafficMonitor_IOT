@@ -525,12 +525,43 @@ def test_timeline_generator_never_concurrent_green():
         all_red_sec=1.0,
     )
 
-    # Check every second across 60 seconds
+    # Check every 500ms across 60 seconds: strictly 6-state single-axis FSM
     for t_ms in range(0, 60000, 500):
         phase = timeline.get_phase_at(t_ms)
-        assert phase in ("A_GREEN", "A_YELLOW", "ALL_RED", "B_GREEN", "B_YELLOW")
+        assert phase in ("A_GREEN", "A_YELLOW", "ALL_RED_AFTER_A", "B_GREEN", "B_YELLOW", "ALL_RED_AFTER_B")
         # Ensure phase is a single atomic state
         assert not (phase == "A_GREEN" and phase == "B_GREEN")
+
+
+def test_timeline_generator_asymmetric_all_red_and_zero_skip():
+    tl = TimelineGenerator.generate_timed(
+        duration_ms=73000,
+        a_green_sec=40.0,
+        b_green_sec=20.0,
+        yellow_a_sec=2.0,
+        yellow_b_sec=2.0,
+        all_red_after_a_sec=3.0,
+        all_red_after_b_sec=6.0,
+    )
+    assert [(c.at_video_ms, c.phase) for c in tl.changes] == [
+        (0, "A_GREEN"),
+        (40000, "A_YELLOW"),
+        (42000, "ALL_RED_AFTER_A"),
+        (45000, "B_GREEN"),
+        (65000, "B_YELLOW"),
+        (67000, "ALL_RED_AFTER_B"),
+    ]
+
+    tl_zero = TimelineGenerator.generate_timed(
+        duration_ms=20000,
+        a_green_sec=5.0,
+        b_green_sec=4.0,
+        yellow_a_sec=2.0,
+        yellow_b_sec=1.0,
+        all_red_after_a_sec=0.0,
+        all_red_after_b_sec=0.0,
+    )
+    assert all("ALL_RED" not in c.phase for c in tl_zero.changes)
 
 
 def test_fake_serial_adapter():
@@ -1071,3 +1102,27 @@ def test_live_instant_wrong_way_and_lane_crossing_fire_in_one_frame(sample_scene
         assert engine.process_frame(TrackFrame("CAM_01", 20 + idx, 1500 + idx * 100, [1000, 1000], [
             TrackObservation(track_id=6, vehicle_type="car", bbox_xyxy=bx, ground_point_xy=pt),
         ])) == []
+
+
+def test_red_light_composite_independent_phases(sample_scene):
+    def run_crossing_a(phase: str):
+        timeline = SignalTimeline(
+            timeline_id="tl", version=1, video_id="v", mode="live",
+            changes=[SignalChange(at_video_ms=0, phase=phase, source="timer", seq=1)],
+        )
+        engine = RuleEngine(sample_scene, timeline, rule_run_id=f"r_{phase}")
+        events = []
+        for idx, y in enumerate((250, 320, 380)):
+            events.extend(engine.process_frame(TrackFrame("CAM_01", idx, idx * 100, [1000, 1000], [
+                TrackObservation(track_id=1, vehicle_type="car", bbox_xyxy=[200, y - 30, 260, y], ground_point_xy=[230, y]),
+            ])))
+        return [e.rule_type for e in events]
+
+    # Permitted phases for Road A: ALL_GREEN, A_GREEN_B_YELLOW, A_YELLOW_B_GREEN, BOTH_YELLOW
+    for allowed_phase in ("ALL_GREEN", "A_GREEN_B_YELLOW", "A_YELLOW_B_GREEN", "BOTH_YELLOW"):
+        assert run_crossing_a(allowed_phase) == [], f"{allowed_phase} must allow Road A"
+
+    # Red for Road A: ALL_RED, ALL_RED_AFTER_A, ALL_RED_AFTER_B, B_GREEN, B_YELLOW
+    for red_phase in ("ALL_RED", "ALL_RED_AFTER_A", "ALL_RED_AFTER_B", "B_GREEN", "B_YELLOW"):
+        assert run_crossing_a(red_phase) == ["red_light"], f"{red_phase} must flag Road A"
+

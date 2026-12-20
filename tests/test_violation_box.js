@@ -137,7 +137,7 @@ async function main() {
   const normalBox = boxes.at(-1);
   assert.equal(normalBox.color, "#10b981", "Normal car must have green box (#10b981)");
   assert.equal(normalBox.lineWidth, 2, "Normal car must have 2px lineWidth");
-  assert.equal(labels.at(-1).text, "ID:10 car", "Normal car must display ID:10 car without violation suffix");
+  assert.equal(labels.at(-1).text, "ID:10", "Normal car must display ID:10 without vehicle type or violation suffix");
 
   // 3. Car with violation -> red box (#ef4444), lineWidth 3, red badge and error name
   eventsManager.events = [
@@ -169,7 +169,7 @@ async function main() {
   const violBox = boxes.at(-1);
   assert.equal(violBox.color, "#ef4444", "Violating car box must be red (#ef4444)");
   assert.equal(violBox.lineWidth, 3, "Violating car box must have lineWidth 3");
-  assert.equal(labels.at(-1).text, "ID:12 car · Vượt Đèn Đỏ", "Badge label must contain violation text");
+  assert.equal(labels.at(-1).text, "ID:12 · Vượt Đèn Đỏ", "Badge label must contain violation text");
   assert.equal(strokes.at(-1).color, "#ef4444", "Trajectory line must be red for violating car");
 
   // 4. Before violation occurred (nowMs < event_timestamp_ms) -> remains green
@@ -184,7 +184,7 @@ async function main() {
   const beforeBox = boxes.at(-1);
   assert.equal(beforeBox.color, "#10b981", "Before violation timestamp, box should remain green");
   assert.equal(beforeBox.lineWidth, 2);
-  assert.equal(labels.at(-1).text, "ID:12 car");
+  assert.equal(labels.at(-1).text, "ID:12");
 
   // 5. Dismissed event -> does not turn red
   eventsManager.events = [
@@ -210,7 +210,7 @@ async function main() {
   const dismissedBox = boxes.at(-1);
   assert.equal(dismissedBox.color, "#10b981", "Dismissed violation must not turn box red");
   assert.equal(dismissedBox.lineWidth, 2);
-  assert.equal(labels.at(-1).text, "ID:15 car");
+  assert.equal(labels.at(-1).text, "ID:15");
 
   // 6. Motion track is skipped from violation logic
   player.setLiveMode(false);
@@ -270,7 +270,7 @@ async function main() {
     tracks: [{ track_id: 21, vehicle_type: "car", bbox_xyxy: [32, 24, 64, 48] }],
   });
   assert.equal(boxes.at(-1).color, "#ef4444");
-  assert.equal(labels.at(-1).text, "ID:21 car · Ngược Chiều · Vượt Đèn Đỏ");
+  assert.equal(labels.at(-1).text, "ID:21 · Ngược Chiều · Vượt Đèn Đỏ");
 
   // Older DB loadEvents snapshot must NOT drop newer liveViolations buffered in eventsManager
   eventsManager.events = [eventsManager.liveViolations[0]];

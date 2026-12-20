@@ -16,7 +16,7 @@ from ..geometry import (
     scale_point,
     segment_intersection_fraction,
 )
-from ..schemas import SceneConfig, SignalTimeline, TrackFrame, TrackObservation, ViolationEvent
+from ..schemas import SceneConfig, SignalTimeline, TrackFrame, TrackObservation, ViolationEvent, road_phase_for
 from .base import BaseRule
 
 
@@ -306,8 +306,9 @@ class RedLightRule(BaseRule):
 
                     # Yellow is a separate phase; crossing on one's own yellow
                     # must not be reported as a red-light violation.
-                    # ALL_YELLOW means both directions show yellow, so either group may pass.
-                    if current_phase in {f"{road.signal_group}_GREEN", f"{road.signal_group}_YELLOW", "ALL_YELLOW"}:
+                    # ALL_YELLOW means manual flashing yellow (both may pass);
+                    # composite auto phases check each road's own signal color.
+                    if current_phase == "ALL_YELLOW" or road_phase_for(current_phase, road.signal_group) in {"GREEN", "YELLOW"}:
                         permitted_map[stop_line.id] = {
                             "at_ms": crossing_ms,
                             "cross_pt": cross_pt,

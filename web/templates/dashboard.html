@@ -220,27 +220,36 @@
           <div id="tabManual" class="signal-tab" onclick="signalPanel.setMode('manual')">👆 Chuyển Đèn Thủ Công</div>
         </div>
 
-        <!-- Timed Mode Inputs -->
+        <!-- Timed Mode Inputs (Single-Axis 6-State FSM; Red is auto-computed) -->
         <div id="timedInputsBox" class="timed-inputs-box">
           <div class="timed-input-row">
-            <span>Tuyến A:</span>
-            <div>
-              Xanh <input type="number" id="inputAGreenSec" value="15" min="3" max="120">s
-              &nbsp;|&nbsp;
-              Vàng <input type="number" id="inputAYellowSec" value="3" min="1" max="10">s
+            <span class="timed-road-label">Đường A:</span>
+            <div class="timed-input-fields">
+              <label class="timed-field">Xanh <input type="number" id="inputGreenA" value="15" min="1" max="300">s</label>
+              <label class="timed-field">Vàng <input type="number" id="inputYellowA" value="3" min="1" max="30">s</label>
+              <label class="timed-field" title="Pha cả 2 đỏ sau khi đường A hết vàng (có thể = 0)">Đỏ sau A <input type="number" id="inputAllRedAfterA" value="2" min="0" max="60">s</label>
             </div>
           </div>
           <div class="timed-input-row">
-            <span>Tuyến B:</span>
-            <div>
-              Xanh <input type="number" id="inputBGreenSec" value="15" min="3" max="120">s
-              &nbsp;|&nbsp;
-              Vàng <input type="number" id="inputBYellowSec" value="3" min="1" max="10">s
+            <span class="timed-road-label">Đường B:</span>
+            <div class="timed-input-fields">
+              <label class="timed-field">Xanh <input type="number" id="inputGreenB" value="15" min="1" max="300">s</label>
+              <label class="timed-field">Vàng <input type="number" id="inputYellowB" value="3" min="1" max="30">s</label>
+              <label class="timed-field" title="Pha cả 2 đỏ sau khi đường B hết vàng (có thể = 0)">Đỏ sau B <input type="number" id="inputAllRedAfterB" value="2" min="0" max="60">s</label>
             </div>
           </div>
-          <button class="btn-outline" style="margin-top:2px; font-size:0.72rem; padding:3px; justify-content:center;" onclick="signalPanel.applyTimedConfig()">
-            Áp Dụng Chu Kỳ
-          </button>
+          <div class="timed-derived-summary">
+            <span>Chu kỳ: <strong id="derivedTotalCycle">40s</strong></span>
+            <span>Đỏ A (tự tính): <strong id="derivedRedA">22s</strong></span>
+            <span>Đỏ B (tự tính): <strong id="derivedRedB">22s</strong></span>
+          </div>
+          <div id="timedValidationError" class="timed-validation-error" style="display:none;"></div>
+          <div id="pendingConfigNotice" class="timed-pending-notice" style="display:none;"></div>
+          <div class="timed-apply-row">
+            <button type="button" id="applyTimedBtn" class="btn-primary timed-apply-btn" onclick="signalPanel.applyTimedConfig('restart')" title="Áp dụng ngay cấu hình và bắt đầu chạy giây trên đèn thực tế">
+              Áp Dụng Ngay
+            </button>
+          </div>
         </div>
 
         <!-- Manual Hint -->
@@ -274,7 +283,7 @@
             <span class="traffic-light-name">ĐƯỜNG B</span>
             <div class="traffic-light-housing">
               <div id="bulbB_red" class="light-bulb red active" onclick="signalPanel.onBulbClick('B', 'red')">
-                <span id="bulbB_red_count">18</span>
+                <span id="bulbB_red_count">20</span>
               </div>
               <div id="bulbB_yellow" class="light-bulb yellow" onclick="signalPanel.onBulbClick('B', 'yellow')">
                 <span id="bulbB_yellow_count"></span>

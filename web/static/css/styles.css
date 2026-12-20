@@ -672,18 +672,92 @@ input[type="text"]:focus, input[type="number"]:focus, select:focus {
   display: flex;
   align-items: center;
   justify-content: space-between;
+  gap: 6px;
 }
 
-.timed-input-row span {
+.timed-road-label {
   font-weight: 600;
   color: var(--text-body);
+  white-space: nowrap;
+}
+
+.timed-input-fields {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: nowrap;
+}
+
+.timed-field {
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  white-space: nowrap;
+  color: var(--text-body);
+  font-size: 0.72rem;
 }
 
 .timed-input-row input {
-  width: 44px;
-  padding: 2px 4px;
+  width: 38px;
+  padding: 2px 3px;
   text-align: center;
+  font-size: 0.72rem;
+}
+
+.timed-derived-summary {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  font-size: 0.68rem;
+  color: var(--text-muted);
+  background: rgba(255, 255, 255, 0.7);
+  border: 1px dashed var(--border-color);
+  border-radius: 4px;
+  padding: 3px 6px;
+  flex-wrap: wrap;
+}
+
+.timed-derived-summary strong {
+  color: var(--text-body);
+}
+
+.timed-validation-error {
+  font-size: 0.68rem;
+  line-height: 1.25;
+  color: #991b1b;
+  background: #fee2e2;
+  border: 1px solid #fca5a5;
+  border-radius: 4px;
+  padding: 3px 6px;
+}
+
+.timed-pending-notice {
+  font-size: 0.68rem;
+  line-height: 1.25;
+  color: #1e40af;
+  background: #dbeafe;
+  border: 1px solid #93c5fd;
+  border-radius: 4px;
+  padding: 3px 6px;
+}
+
+.timed-apply-row {
+  display: flex;
+  gap: 5px;
+  margin-top: 2px;
+}
+
+.timed-apply-btn {
+  width: 100%;
   font-size: 0.75rem;
+  padding: 5px 10px;
+  justify-content: center;
+}
+
+.timed-apply-btn:disabled {
+  opacity: 0.55;
+  cursor: not-allowed;
 }
 
 /* Traffic Light Columns (Side-by-side) */

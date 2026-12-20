@@ -417,7 +417,7 @@ class VideoCanvasPlayer {
             ? violationRuleLabel(ev.rule_type)
             : (ev.rule_type === "wrong_way" ? "Ngược Chiều" : ev.rule_type === "lane_encroachment" ? "Lấn Vạch" : "Vượt Đèn Đỏ")
         );
-        label = `ID:${trk.track_id} ${trk.vehicle_type || "vehicle"} · ${ruleLabels.join(" · ")}`;
+        label = `ID:${trk.track_id} · ${ruleLabels.join(" · ")}`;
       } else {
         if (trk.track_source === "motion") color = "#a855f7"; // motion candidate
         else if (trk.vehicle_type === "motorcycle") color = "#06b6d4"; // cyan
@@ -426,7 +426,7 @@ class VideoCanvasPlayer {
 
         label = trk.track_source === "motion"
           ? `ID:M${Math.abs(trk.track_id)} ${trk.observation_kind === "detection" ? "vật thể chuyển động" : "đang giữ ID"}`
-          : `ID:${trk.track_id} ${trk.vehicle_type}`;
+          : `ID:${trk.track_id}`;
       }
 
       // Draw bounding box (live coasted tracks keep solid steady look at slight alpha)

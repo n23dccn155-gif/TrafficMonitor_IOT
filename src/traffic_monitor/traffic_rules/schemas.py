@@ -164,10 +164,69 @@ class SceneConfig:
         )
 
 
+PHASE_TO_ROADS: Dict[str, Tuple[str, str]] = {
+    "A_GREEN": ("GREEN", "RED"),
+    "A_YELLOW": ("YELLOW", "RED"),
+    "ALL_RED_AFTER_A": ("RED", "RED"),
+    "B_GREEN": ("RED", "GREEN"),
+    "B_YELLOW": ("RED", "YELLOW"),
+    "ALL_RED_AFTER_B": ("RED", "RED"),
+    "ALL_RED": ("RED", "RED"),
+    # Legacy read-only phases kept for backward compatibility with existing timelines/tests.
+    # The single-axis FSM, Web UI timed mode, and Arduino AUTO never emit these.
+    "ALL_GREEN": ("GREEN", "GREEN"),
+    "A_GREEN_B_YELLOW": ("GREEN", "YELLOW"),
+    "A_YELLOW_B_GREEN": ("YELLOW", "GREEN"),
+    "BOTH_YELLOW": ("YELLOW", "YELLOW"),
+}
+
+ROADS_TO_PHASE: Dict[Tuple[str, str], str] = {
+    ("GREEN", "RED"): "A_GREEN",
+    ("YELLOW", "RED"): "A_YELLOW",
+    ("RED", "GREEN"): "B_GREEN",
+    ("RED", "YELLOW"): "B_YELLOW",
+    ("RED", "RED"): "ALL_RED",
+    ("GREEN", "GREEN"): "ALL_GREEN",
+    ("GREEN", "YELLOW"): "A_GREEN_B_YELLOW",
+    ("YELLOW", "GREEN"): "A_YELLOW_B_GREEN",
+    ("YELLOW", "YELLOW"): "BOTH_YELLOW",
+}
+
+# Includes ALL_YELLOW (manual flashing yellow pause mode).
+VALID_SIGNAL_PHASES = frozenset((*PHASE_TO_ROADS.keys(), "ALL_YELLOW"))
+
+
+def phase_for_roads(road_a: str, road_b: str) -> str:
+    """Map independent (road_a, road_b) colors to canonical phase name."""
+    key = (str(road_a).upper(), str(road_b).upper())
+    if key not in ROADS_TO_PHASE:
+        raise ValueError(f"Invalid road color pair: {road_a!r}, {road_b!r}")
+    return ROADS_TO_PHASE[key]
+
+
+def roads_for_phase(phase: str) -> Optional[Tuple[str, str]]:
+    """Return (road_a, road_b) colors for a phase; ALL_YELLOW maps to both YELLOW."""
+    if phase == "ALL_YELLOW":
+        return ("YELLOW", "YELLOW")
+    return PHASE_TO_ROADS.get(phase)
+
+
+def road_phase_for(phase: str, signal_group: str) -> Optional[str]:
+    """Return 'GREEN', 'YELLOW', or 'RED' for road 'A' or 'B', or None if unknown."""
+    roads = roads_for_phase(phase)
+    if roads is None:
+        return None
+    if signal_group == "A":
+        return roads[0]
+    if signal_group == "B":
+        return roads[1]
+    return None
+
+
 @dataclass
 class SignalChange:
     at_video_ms: int
-    phase: str  # "A_GREEN", "A_YELLOW", "ALL_RED", "ALL_YELLOW", "B_GREEN", "B_YELLOW"
+    phase: str  # A_GREEN/A_YELLOW/B_GREEN/B_YELLOW/ALL_RED/ALL_GREEN/A_GREEN_B_YELLOW/A_YELLOW_B_GREEN/BOTH_YELLOW/ALL_YELLOW
     source: str = "simulation"
     seq: int = 1
 

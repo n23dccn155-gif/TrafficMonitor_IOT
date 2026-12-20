@@ -6,22 +6,70 @@ import threading
 import time
 
 
-PHASES = {"A_GREEN", "A_YELLOW", "B_GREEN", "B_YELLOW", "ALL_YELLOW", "ALL_RED"}
+from src.traffic_monitor.traffic_rules.schemas import VALID_SIGNAL_PHASES
+
+PHASES = set(VALID_SIGNAL_PHASES)
 PORT_PATTERN = re.compile(r"COM[1-9][0-9]*\Z", re.IGNORECASE)
 
 
 def parse_state(line: str) -> dict:
     parts = line.strip().split()
-    if (len(parts) != 8 or parts[0] != "STATE" or parts[1] not in PHASES
-            or parts[7] not in {"AUTO", "MANUAL"}):
+    if (
+        len(parts) != 12
+        or parts[0] != "STATE"
+        or parts[1] not in PHASES
+        or parts[10] not in {"AUTO", "MANUAL"}
+        or parts[11] not in {"0", "1"}
+    ):
+        if len(parts) in (8, 11) and parts[0] == "STATE":
+            raise ValueError(
+                f"Firmware Arduino Uno đang ở phiên bản cũ ({len(parts)} trường). "
+                "Vui lòng nạp lại file arduino/traffic_signal/traffic_signal.ino."
+            )
         raise ValueError(f"Invalid Uno response: {line[:80]}")
-    remaining_ms, a_green, a_yellow, b_green, b_yellow = map(int, parts[2:7])
-    if min(remaining_ms, a_green, a_yellow, b_green, b_yellow) < 0:
+    (
+        a_rem_ms,
+        b_rem_ms,
+        green_a,
+        yellow_a,
+        all_red_after_a,
+        green_b,
+        yellow_b,
+        all_red_after_b,
+    ) = map(int, parts[2:10])
+    if (
+        min(
+            a_rem_ms,
+            b_rem_ms,
+            green_a,
+            yellow_a,
+            all_red_after_a,
+            green_b,
+            yellow_b,
+            all_red_after_b,
+        )
+        < 0
+    ):
         raise ValueError("Invalid negative Uno timing")
+    red_a = all_red_after_a + green_b + yellow_b + all_red_after_b
+    red_b = all_red_after_b + green_a + yellow_a + all_red_after_a
+    total_cycle = green_a + yellow_a + all_red_after_a + green_b + yellow_b + all_red_after_b
     return {
-        "phase": parts[1], "remaining_ms": remaining_ms, "mode": parts[7].lower(),
-        "a_green": a_green, "a_yellow": a_yellow,
-        "b_green": b_green, "b_yellow": b_yellow,
+        "phase": parts[1],
+        "remaining_ms": min(a_rem_ms, b_rem_ms),
+        "a_remaining_ms": a_rem_ms,
+        "b_remaining_ms": b_rem_ms,
+        "mode": parts[10].lower(),
+        "green_a": green_a,
+        "yellow_a": yellow_a,
+        "all_red_after_a": all_red_after_a,
+        "green_b": green_b,
+        "yellow_b": yellow_b,
+        "all_red_after_b": all_red_after_b,
+        "red_a": red_a,
+        "red_b": red_b,
+        "total_cycle_sec": total_cycle,
+        "has_pending": parts[11] == "1",
     }
 
 
