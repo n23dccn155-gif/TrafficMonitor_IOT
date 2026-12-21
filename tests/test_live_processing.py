@@ -12,7 +12,9 @@ from monitor.models import RuleRunRecord, SceneConfigRecord, ViolationEventRecor
 from monitor.services.arduino_signal_service import ArduinoSignalService
 from monitor.services.droidcam_service import DroidCamManager
 from monitor.services.live_signal_timer import LiveSignalTimer
-from monitor.services.live_processing_service import LiveProcessingManager, is_usable_vehicle_box
+from monitor.services.live_processing_service import (
+    INFERENCE_MAX_CONSECUTIVE_FAILURES, LiveProcessingManager, is_usable_vehicle_box,
+)
 from src.traffic_monitor.traffic_rules.engine import RuleEngine
 from src.traffic_monitor.traffic_rules.schemas import SignalTimeline
 
@@ -925,3 +927,217 @@ def test_live_worker_uses_ground_point_not_bbox_center():
     assert captured_kwargs["lane_use_bbox_center"] is False
     assert captured_kwargs["lane_center_fallback"] is False
 
+
+
+def _scene_for_recovery_test(name):
+    return SceneConfigRecord.objects.create(
+        scene_id=name, source_id="live", version=1,
+        data_json={"scene_id": name, "source_id": "live", "reference_size": [640, 480], "roads": {}},
+    )
+
+
+@pytest.mark.django_db(transaction=True)
+def test_live_transient_inference_error_recovers_in_same_run():
+    """Một lần suy luận lỗi rồi thành công: cảnh báo tự hết, box/ID trở lại, không sửa model."""
+    class FakeVal:
+        def __init__(self, v):
+            self.v = v
+
+        def item(self):
+            return self.v
+
+        def tolist(self):
+            return self.v
+
+    gate = threading.Event()
+    second_seen = threading.Event()
+
+    class FlakyModel:
+        predictor = None
+
+        def __init__(self):
+            self.calls = 0
+
+        def predict(self, *args, **kwargs):
+            self.calls += 1
+            if self.calls == 1:
+                raise RuntimeError("transient inference failure")
+            if self.calls == 2:
+                second_seen.set()
+                gate.wait(timeout=3)
+            box = SimpleNamespace(
+                id=None, xyxy=[FakeVal([100, 100, 180, 160])], cls=FakeVal(2), conf=FakeVal(0.8),
+            )
+            return [SimpleNamespace(boxes=[box], names={2: "car"})]
+
+    scene = _scene_for_recovery_test("scene_flaky_inference")
+    camera = DroidCamManager.get_instance()
+    manager = LiveProcessingManager.get_instance()
+    camera.connect("mock://droidcam")
+    manager.stop()
+    prev = (manager._model, manager._model_error, manager._model_backend, manager._model_ready.is_set())
+    try:
+        manager._model = (FlakyModel(), "cpu")
+        manager._model_error = ""
+        manager._model_backend = "onnx"
+        manager._model_ready.set()
+        with patch.object(manager, "prepare"):
+            run_id = manager.start(scene, {"mode": "manual", "phase": "A_GREEN"})["run_id"]
+            assert second_seen.wait(timeout=3)
+            while_gate = manager.get_status()
+            assert while_gate["run_id"] == run_id
+            assert while_gate["status"] == "RUNNING"
+            assert "Lỗi suy luận tạm thời (1/" in while_gate["detector_warning"]
+            assert while_gate["model_loaded"] is True
+            assert while_gate["frame"]["tracks"] == []
+            gate.set()
+            deadline = time.monotonic() + 3
+            st = while_gate
+            while time.monotonic() < deadline:
+                st = manager.get_status()
+                if not st["detector_warning"] and st["frame"] and st["frame"]["tracks"]:
+                    break
+                time.sleep(0.02)
+            assert st["run_id"] == run_id
+            assert st["detector_warning"] == ""
+            assert st["model_loaded"] is True
+            assert any(t["track_id"] == 1 for t in st["frame"]["tracks"])
+            assert not ViolationEventRecord.objects.filter(rule_run_id=run_id).exists()
+    finally:
+        gate.set()
+        manager.stop()
+        camera.stop()
+        manager._model, manager._model_error, manager._model_backend = prev[0], prev[1], prev[2]
+        if not prev[3]:
+            manager._model_ready.clear()
+
+
+@pytest.mark.django_db(transaction=True)
+def test_live_repeated_inference_errors_stop_after_limit_and_new_session_resumes():
+    """Lỗi liên tiếp dừng đúng sau giới hạn lần thử, giữ model, phiên mới thử lại."""
+    class AlwaysFailModel:
+        predictor = None
+
+        def __init__(self):
+            self.calls = 0
+            self.fail = True
+
+        def predict(self, *args, **kwargs):
+            self.calls += 1
+            if self.fail:
+                raise RuntimeError("gpu gone")
+            return [SimpleNamespace(boxes=None, names={})]
+
+    scene = _scene_for_recovery_test("scene_always_fail_inference")
+    camera = DroidCamManager.get_instance()
+    manager = LiveProcessingManager.get_instance()
+    camera.connect("mock://droidcam")
+    manager.stop()
+    prev = (manager._model, manager._model_error, manager._model_backend, manager._model_ready.is_set())
+    model = AlwaysFailModel()
+    try:
+        manager._model = (model, "cpu")
+        manager._model_error = ""
+        manager._model_backend = "onnx"
+        manager._model_ready.set()
+        with patch.object(manager, "prepare"):
+            run_id = manager.start(scene, {"mode": "manual", "phase": "A_GREEN"})["run_id"]
+            deadline = time.monotonic() + 4
+            status = manager.get_status()
+            while time.monotonic() < deadline:
+                status = manager.get_status()
+                if "Nhận diện lỗi liên tiếp" in status["detector_warning"]:
+                    break
+                time.sleep(0.02)
+            assert status["run_id"] == run_id
+            assert "Nhận diện lỗi liên tiếp" in status["detector_warning"]
+            assert "khởi động lại nhận diện" in status["detector_warning"]
+            assert status["model_loaded"] is True
+            assert isinstance(manager._model, tuple)
+            assert model.calls == INFERENCE_MAX_CONSECUTIVE_FAILURES
+            time.sleep(0.25)
+            assert model.calls == INFERENCE_MAX_CONSECUTIVE_FAILURES  # đã dừng thử, không nạp lại theo khung
+            manager.stop()
+            assert manager.get_status()["status"] == "IDLE"
+
+            # Phiên mới được phép thử lại; model nay trả 0 xe hợp lệ -> cảnh báo hết.
+            model.fail = False
+            run2 = manager.start(scene, {"mode": "manual", "phase": "A_GREEN"})["run_id"]
+            assert run2 != run_id
+            deadline = time.monotonic() + 3
+            st2 = manager.get_status()
+            while time.monotonic() < deadline:
+                st2 = manager.get_status()
+                if st2["status"] == "RUNNING" and st2["frame"] and st2["detector_warning"] == "":
+                    break
+                time.sleep(0.02)
+            assert st2["run_id"] == run2
+            assert st2["detector_warning"] == ""
+            assert model.calls > INFERENCE_MAX_CONSECUTIVE_FAILURES  # phiên mới không bị khóa bởi lần dừng cũ
+    finally:
+        manager.stop()
+        camera.stop()
+        manager._model, manager._model_error, manager._model_backend = prev[0], prev[1], prev[2]
+        if not prev[3]:
+            manager._model_ready.clear()
+
+
+@pytest.mark.django_db(transaction=True)
+def test_live_post_processing_error_reports_step_and_keeps_model():
+    """Lỗi sau suy luận: giữ model, log/cảnh báo nêu đúng bước lỗi, không tắt nhận diện."""
+    class FakeVal:
+        def __init__(self, v):
+            self.v = v
+
+        def item(self):
+            return self.v
+
+        def tolist(self):
+            return self.v
+
+    class BrokenNamesModel:
+        predictor = None
+
+        def __init__(self):
+            self.calls = 0
+
+        def predict(self, *args, **kwargs):
+            self.calls += 1
+            box = SimpleNamespace(
+                id=None, xyxy=[FakeVal([100, 100, 180, 160])], cls=FakeVal(2), conf=FakeVal(0.8),
+            )
+            # names thiếu class 2: lỗi KeyError trong bước collect_boxes.
+            return [SimpleNamespace(boxes=[box], names={})]
+
+    scene = _scene_for_recovery_test("scene_post_error")
+    camera = DroidCamManager.get_instance()
+    manager = LiveProcessingManager.get_instance()
+    camera.connect("mock://droidcam")
+    manager.stop()
+    prev = (manager._model, manager._model_error, manager._model_backend, manager._model_ready.is_set())
+    model = BrokenNamesModel()
+    try:
+        manager._model = (model, "cpu")
+        manager._model_error = ""
+        manager._model_backend = "onnx"
+        manager._model_ready.set()
+        with patch.object(manager, "prepare"):
+            run_id = manager.start(scene, {"mode": "manual", "phase": "A_GREEN"})["run_id"]
+            deadline = time.monotonic() + 3
+            status = manager.get_status()
+            while time.monotonic() < deadline:
+                status = manager.get_status()
+                if "Lỗi xử lý sau suy luận" in status["detector_warning"]:
+                    break
+                time.sleep(0.02)
+            assert status["run_id"] == run_id
+            assert "Lỗi xử lý sau suy luận tại bước collect_boxes" in status["detector_warning"]
+            assert status["model_loaded"] is True
+            assert isinstance(manager._model, tuple)  # không xóa model vì lỗi hậu xử lý
+            assert not ViolationEventRecord.objects.filter(rule_run_id=run_id).exists()
+    finally:
+        manager.stop()
+        camera.stop()
+        manager._model, manager._model_error, manager._model_backend = prev[0], prev[1], prev[2]
+        if not prev[3]:
+            manager._model_ready.clear()

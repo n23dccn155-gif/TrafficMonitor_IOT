@@ -36,6 +36,10 @@ from .input_optimizer import (
 
 TRACKER_CONFIG = str(Path(__file__).with_name("bytetrack_live.yaml"))
 DETECT_CONF = 0.1  # thấp để ByteTrack có box cho bước ghép thứ hai; lọc thật ở TrackFilter
+# P1: một lần suy luận lỗi không được tắt nhận diện của cả phiên.
+# Thử lại tối đa ngần này khung liên tiếp trên cùng model đã nạp; quá số này thì
+# giữ model nhưng dừng gọi suy luận và báo người vận hành khởi động lại nhận diện.
+INFERENCE_MAX_CONSECUTIVE_FAILURES = 3
 logger = logging.getLogger(__name__)
 
 
@@ -85,18 +89,24 @@ class LiveProcessingManager:
         self._model = None
         self._model_error = ""
         self._model_backend = ""
+        self._prepare_generation = 0
 
     def prepare(self):
         """Load weights and warm inference while the user draws the scene."""
+        # Chỉ một luồng nạp tại một thời điểm, và không giữ _prepare_lock trong lúc
+        # thread nạp cần nó: mỗi lần nạp mang một số thế hệ riêng để lần nạp cũ
+        # không ghi đè model mới.
         with self._prepare_lock:
             if self._model == "loading" or (self._model_ready.is_set() and self._model is not None):
                 return
             self._model_ready.clear()
             self._model_error = ""
             self._model = "loading"
-            threading.Thread(target=self._prepare_worker, daemon=True).start()
+            self._prepare_generation += 1
+            generation = self._prepare_generation
+        threading.Thread(target=self._prepare_worker, args=(generation,), daemon=True).start()
 
-    def _prepare_worker(self):
+    def _prepare_worker(self, generation: int | None = None):
         try:
             os.environ.setdefault("YOLO_CONFIG_DIR", str(settings.BASE_DIR / "outputs" / ".ultralytics"))
             import numpy as np
@@ -123,15 +133,21 @@ class LiveProcessingManager:
                 warmup_imgsz = 960 if str(device).startswith("cuda") else 640
             model.predict(np.zeros((480, 640, 3), dtype=np.uint8), imgsz=warmup_imgsz, device=device, verbose=False)
             with self._prepare_lock:
+                if generation is not None and generation != self._prepare_generation:
+                    return  # Một lần nạp mới hơn đã bắt đầu: bỏ kết quả cũ.
                 self._model = (model, device)
                 self._model_backend = backend
         except Exception as exc:
             with self._prepare_lock:
+                if generation is not None and generation != self._prepare_generation:
+                    return
                 self._model = None
                 self._model_error = str(exc)
                 self._model_backend = ""
         finally:
-            self._model_ready.set()
+            with self._prepare_lock:
+                if generation is None or generation == self._prepare_generation:
+                    self._model_ready.set()
 
     @classmethod
     def get_instance(cls):
@@ -459,6 +475,8 @@ class LiveProcessingManager:
             last_seek_epoch = 0
             frame_index = 0
             model_reset = False
+            inference_failures = 0
+            inference_halted = False
             segment_index = 0
             was_paused = False
             is_mp4_source = hasattr(camera, "get_frame_snapshot")
@@ -540,7 +558,11 @@ class LiveProcessingManager:
                         model_backend = self._model_backend
                 else:
                     model_pair = None
-                if model_pair is not None:
+                inference_attempted = False
+                inference_error = None
+                post_error_step = None
+                if model_pair is not None and not inference_halted:
+                    inference_attempted = True
                     model, device = model_pair
                     use_direct = callable(getattr(model, "predict", None)) and (
                         model_backend in ("onnx", "pytorch") or not callable(getattr(model, "track", None))
@@ -560,6 +582,7 @@ class LiveProcessingManager:
                     )
                     yolo_frame = cv2.resize(source_frame[ry1:ry2, rx1:rx2], yolo_size, interpolation=cv2.INTER_AREA)
                     detect_classes = LIVE_DETECT_CLASSES if roi_polygons else list(VEHICLE_CLASSES)
+                    step = "inference"
                     try:
                         infer_started = time.perf_counter()
                         with self._model_lock:
@@ -587,6 +610,7 @@ class LiveProcessingManager:
                                     conf=DETECT_CONF, imgsz=imgsz, agnostic_nms=True, device=device, verbose=False,
                                 )[0]
                         inference_ms = round((time.perf_counter() - infer_started) * 1000)
+                        step = "collect_boxes"
                         boxes = result.boxes
                         raw_box_count = len(boxes) if boxes is not None else 0
                         without_track_id = (
@@ -681,6 +705,7 @@ class LiveProcessingManager:
                             veto_boxes.append(mapped_box)
                         veto_box_count = len(veto_boxes)
 
+                        step = "surface_detection"
                         if roi_polygons:
                             surface_boxes = road_detector.detect(
                                 source_frame,
@@ -699,9 +724,11 @@ class LiveProcessingManager:
                                     "detector": "surface",
                                 })
                         # Một lần cho cả frame: gán/ghép ID trực tiếp từ Frame 1 khi use_direct=True.
+                        step = "track_update"
                         states = track_filter.update_frame(
                             frame_detections, timestamp_ms, frame=source_frame, direct_tracking=use_direct,
                         )
+                        step = "build_tracks"
                         for detection, state in zip(frame_detections, states):
                             displayed = {
                                 "vehicle_type": detection["vehicle_type"],
@@ -734,11 +761,55 @@ class LiveProcessingManager:
                                 "observation_kind": "detection",
                             })
                     except Exception as exc:
-                        logger.exception("YOLO live inference failed")
-                        with self._prepare_lock:
-                            self._model_error = str(exc)
-                            self._model = None
-                tracks = yolo_tracks + track_filter.coasted_tracks(
+                        if step == "inference":
+                            # Lỗi suy luận thoáng qua: giữ model để thử lại ở khung mới.
+                            inference_error = exc
+                            logger.warning("YOLO live inference failed: %s", exc)
+                        else:
+                            post_error_step = step
+                            logger.exception("YOLO live post-processing failed at step %s", step)
+                            with self._prepare_lock:
+                                self._model_error = f"Lỗi xử lý sau suy luận tại bước {step}: {exc}"
+                if inference_error is not None:
+                    inference_failures += 1
+                    if inference_failures >= INFERENCE_MAX_CONSECUTIVE_FAILURES:
+                        inference_halted = True
+                        warning = (
+                            f"Nhận diện lỗi liên tiếp {inference_failures} lần. "
+                            "Hãy khởi động lại nhận diện để thử lại."
+                        )
+                    else:
+                        warning = (
+                            f"Lỗi suy luận tạm thời ({inference_failures}/"
+                            f"{INFERENCE_MAX_CONSECUTIVE_FAILURES}): {inference_error}"
+                        )
+                    with self._prepare_lock:
+                        if isinstance(self._model, tuple):
+                            self._model_error = warning
+                elif inference_attempted and post_error_step is None:
+                    # Một lần suy luận hợp lệ (kể cả 0 xe) là phục hồi: tự hết cảnh báo,
+                    # kể cả cảnh báo còn sót từ phiên trước.
+                    inference_failures = 0
+                    with self._prepare_lock:
+                        if isinstance(self._model, tuple) and self._model_error:
+                            self._model_error = ""
+                # Khung lỗi không được chấm luật hay vẽ box cũ: chỉ box của khung này mới dùng được.
+                frame_failed = bool(
+                    inference_error is not None
+                    or post_error_step is not None
+                    or (model_pair is not None and not inference_attempted)
+                )
+                if frame_failed:
+                    yolo_tracks = []
+                    yolo_detections = []
+                    inference_ms = 0
+                    raw_box_count = 0
+                    without_track_id = 0
+                    rejected_box_count = 0
+                    veto_box_count = 0
+                    unconfirmed_count = 0
+                    surface_detection_count = 0
+                tracks = [] if frame_failed else yolo_tracks + track_filter.coasted_tracks(
                     timestamp_ms,
                     frame_size=processing_size,
                     roi_polygons=roi_polygons,
@@ -786,7 +857,7 @@ class LiveProcessingManager:
                         )
                     else:
                         enforcement_paused = False
-                    events = [] if enforcement_paused else engine.process_frame(TrackFrame.from_dict(frame_data))
+                    events = [] if (enforcement_paused or frame_failed) else engine.process_frame(TrackFrame.from_dict(frame_data))
                 current_boxes = {track["track_id"]: track["bbox_xyxy"] for track in tracks}
                 if events:
                     known_ids = {item["event_id"] for item in self.live_violations}
