@@ -324,7 +324,7 @@ class Application {
     const btn = document.getElementById("toggleSceneOverlayBtn");
     if (!btn) return;
     const visible = this.player ? Boolean(this.player.showSceneOverlay) : true;
-    btn.textContent = visible ? "👁 Ẩn đường A/B, Tim, Stop" : "👁 Hiện đường A/B, Tim, Stop";
+    btn.textContent = visible ? "👁 Ẩn đường và quỹ đạo" : "👁 Hiện đường và quỹ đạo";
     btn.setAttribute("aria-pressed", visible ? "true" : "false");
     btn.classList.toggle("is-visible", visible);
   }
@@ -458,17 +458,16 @@ class Application {
 
     try {
       const res = await fetch("/api/videos/upload/", { method: "POST", body: formData });
-      const data = await res.json();
-      if (data.status === "success") {
-        alert("Đã tải lên video: " + data.filename);
-        await this.loadVideoList();
-        this.currentVideo = data.filename;
-        this.currentTrackingRunId = null;
-        const sel = document.getElementById("videoSelect");
-        if (sel) sel.value = data.filename;
-      } else {
-        alert("Lỗi tải video: " + (data.error || "Không thành công"));
+      const data = await res.json().catch(() => null);
+      if (!res.ok || data?.status !== "success" || !data.filename) {
+        throw new Error(data?.error || `Máy chủ không tải được video (HTTP ${res.status}).`);
       }
+      alert("Đã tải lên video: " + data.filename);
+      await this.loadVideoList();
+      this.currentVideo = data.filename;
+      this.currentTrackingRunId = null;
+      const sel = document.getElementById("videoSelect");
+      if (sel) sel.value = data.filename;
     } catch (e) {
       alert("Lỗi tải file: " + e.message);
     } finally {

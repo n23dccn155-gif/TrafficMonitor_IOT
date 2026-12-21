@@ -33,6 +33,9 @@ struct SignalCfg {
   unsigned int allRedAfterB;
 };
 
+enum AutoApplyMode { APPLY_CYCLE, APPLY_NOW, APPLY_RESET };
+void applyAutoConfig(const SignalCfg &cfg, AutoApplyMode mode, unsigned long now);
+
 struct FsmStep {
   Phase phase;
   byte roadIndex; // 0 = A, 1 = B
@@ -62,6 +65,19 @@ unsigned long phaseStarted = 0UL;
 
 const unsigned long clearanceMs = 500UL;
 const unsigned long yellowFlashMs = 500UL;
+
+// Safe handoff before a forced AUTO restart, e.g. B_GREEN -> B_YELLOW ->
+// ALL_RED_AFTER_B -> A_GREEN. The cleanup uses the NEW configuration's yellow
+// and all-red-after values; the manual clearanceMs (500 ms) stays separate.
+struct PreludeStep {
+  Phase phase;
+  unsigned long durationMs;
+};
+PreludeStep prelude[2];
+byte preludeCount = 0;
+byte preludeIdx = 0;
+unsigned long preludeBoundaryMs = 0UL;
+Phase preludeResumePhase = A_GREEN;
 char command[96];
 byte commandLength = 0;
 bool lineOverflow = false;
@@ -139,8 +155,40 @@ void buildSteps(const SignalCfg &cfg) {
   totalCycleMs = cursor;
 }
 
+bool hasPrelude() {
+  return preludeIdx < preludeCount;
+}
+
+byte preludeResumeIndex() {
+  for (byte i = 0; i < stepCount; ++i) {
+    if (steps[i].phase == preludeResumePhase) return i;
+  }
+  return 0;
+}
+
+// Finish the active safe-handoff step(s), then start the new cycle atomically:
+// cycleStartMs, currentStepIdx and stepEndMs always move together.
+void advancePrelude(unsigned long now) {
+  if (!automatic || !hasPrelude()) return;
+  while (hasPrelude() && (long)(now - preludeBoundaryMs) >= 0) {
+    unsigned long boundary = preludeBoundaryMs;
+    preludeIdx++;
+    if (hasPrelude()) {
+      preludeBoundaryMs = boundary + prelude[preludeIdx].durationMs;
+      showPhase(prelude[preludeIdx].phase, boundary);
+    } else {
+      preludeCount = 0;
+      preludeIdx = 0;
+      currentStepIdx = preludeResumeIndex();
+      cycleStartMs = boundary - steps[currentStepIdx].startMs;
+      stepEndMs = boundary + steps[currentStepIdx].durationMs;
+      showPhase(steps[currentStepIdx].phase, boundary);
+    }
+  }
+}
+
 void advanceFsm(unsigned long now) {
-  if (!automatic || transitioning || stepCount == 0) return;
+  if (!automatic || transitioning || hasPrelude() || stepCount == 0) return;
   bool changed = false;
   // Compare with signed difference so millis() wrap-around remains safe.
   while ((long)(now - stepEndMs) >= 0) {
@@ -165,12 +213,68 @@ void advanceFsm(unsigned long now) {
   }
 }
 
-enum AutoApplyMode { APPLY_CYCLE, APPLY_NOW, APPLY_RESET };
+// Build the pre-new-cycle handoff when the current lamp conflicts with steps[0].
+// Uses the NEW configuration's yellow and all-red-after values only; the manual
+// clearanceMs protection is a separate mechanism and is never added here.
+byte buildSafePrelude(
+    Phase prevPhase,
+    bool wasAuto,
+    unsigned long prevStepStartMs,
+    unsigned long prevStepDurationMs,
+    unsigned long now) {
+  preludeCount = 0;
+  if (prevPhase == steps[0].phase) return 0;
+  bool isGreen = (prevPhase == A_GREEN || prevPhase == B_GREEN);
+  bool isYellow = (prevPhase == A_YELLOW || prevPhase == B_YELLOW);
+  if (!isGreen && !isYellow) return 0;
+  byte road = (prevPhase == A_GREEN || prevPhase == A_YELLOW) ? 0 : 1;
+  if (isGreen && road == 0) return 0;
+
+  unsigned long yellowMs;
+  if (isGreen) {
+    yellowMs = (unsigned long)(road == 0 ? activeCfg.yellowA : activeCfg.yellowB) * 1000UL;
+  } else if (wasAuto) {
+    // Timed yellow: finish only the remainder of that step.
+    unsigned long elapsed = now - prevStepStartMs;
+    yellowMs = elapsed >= prevStepDurationMs ? 0UL : prevStepDurationMs - elapsed;
+  } else {
+    // Manual yellow has no deadline: finish one configured yellow for that route.
+    yellowMs = (unsigned long)(road == 0 ? activeCfg.yellowA : activeCfg.yellowB) * 1000UL;
+  }
+  if (yellowMs > 0UL && preludeCount < 2) {
+    prelude[preludeCount].phase = road == 0 ? A_YELLOW : B_YELLOW;
+    prelude[preludeCount].durationMs = yellowMs;
+    preludeCount++;
+  }
+  unsigned int allRedAfter = road == 0 ? activeCfg.allRedAfterA : activeCfg.allRedAfterB;
+  if (allRedAfter > 0 && preludeCount < 2) {
+    prelude[preludeCount].phase = road == 0 ? ALL_RED_AFTER_A : ALL_RED_AFTER_B;
+    prelude[preludeCount].durationMs = (unsigned long)allRedAfter * 1000UL;
+    preludeCount++;
+  }
+  return preludeCount;
+}
 
 void applyAutoConfig(const SignalCfg &cfg, AutoApplyMode mode, unsigned long now) {
   if (automatic && !transitioning) {
+    advancePrelude(now);
     advanceFsm(now);
   }
+
+  // A safe handoff is already running: update the target config, keep its wait.
+  if (hasPrelude()) {
+    if (mode == APPLY_CYCLE) {
+      pendingCfg = cfg;
+      hasPendingCfg = true;
+    } else {
+      activeCfg = cfg;
+      hasPendingCfg = false;
+      buildSteps(activeCfg);
+      if (mode == APPLY_RESET) preludeResumePhase = A_GREEN;
+    }
+    return;
+  }
+
   if (automatic && !transitioning && mode == APPLY_CYCLE) {
     pendingCfg = cfg;
     hasPendingCfg = true;
@@ -179,10 +283,17 @@ void applyAutoConfig(const SignalCfg &cfg, AutoApplyMode mode, unsigned long now
 
   bool wasAuto = automatic && !transitioning && stepCount > 0;
   Phase prevPhase = phase;
-  unsigned long prevElapsedInStep = 0UL;
+  bool activeClearance = wasAuto && (prevPhase == ALL_RED_AFTER_A || prevPhase == ALL_RED_AFTER_B);
+  unsigned long clearanceEndMs = stepEndMs;
+  if (transitioning) {
+    clearanceEndMs = phaseStarted + clearanceMs;
+    activeClearance = (long)(clearanceEndMs - now) > 0;
+  }
+  unsigned long prevStepStartMs = 0UL;
+  unsigned long prevStepDurationMs = 0UL;
   if (wasAuto) {
-    unsigned long prevStart = cycleStartMs + steps[currentStepIdx].startMs;
-    prevElapsedInStep = now - prevStart;
+    prevStepStartMs = cycleStartMs + steps[currentStepIdx].startMs;
+    prevStepDurationMs = steps[currentStepIdx].durationMs;
   }
 
   activeCfg = cfg;
@@ -190,8 +301,27 @@ void applyAutoConfig(const SignalCfg &cfg, AutoApplyMode mode, unsigned long now
   automatic = true;
   transitioning = false;
   buildSteps(activeCfg);
+  preludeCount = 0;
+  preludeIdx = 0;
+  preludeResumePhase = A_GREEN;
+
+  if (activeClearance) {
+    // Keep the already active clearance even when the new config sets it to zero.
+    prelude[0] = {prevPhase, clearanceEndMs - now};
+    preludeCount = 1;
+    preludeBoundaryMs = clearanceEndMs;
+    if (mode == APPLY_NOW && prevPhase == ALL_RED_AFTER_A) preludeResumePhase = B_GREEN;
+    return;
+  }
 
   if (!wasAuto || mode == APPLY_RESET || mode == APPLY_CYCLE) {
+    byte count = buildSafePrelude(prevPhase, wasAuto, prevStepStartMs, prevStepDurationMs, now);
+    if (count > 0) {
+      preludeIdx = 0;
+      preludeBoundaryMs = now + prelude[0].durationMs;
+      showPhase(prelude[0].phase, now);
+      return;
+    }
     currentStepIdx = 0;
     cycleStartMs = now;
     stepEndMs = now + steps[0].durationMs;
@@ -201,6 +331,7 @@ void applyAutoConfig(const SignalCfg &cfg, AutoApplyMode mode, unsigned long now
 
   // Immediate safe resume: keep same FSM state if possible (clamp elapsed),
   // or advance cleanly in FSM order (never jump A_GREEN -> B_GREEN).
+  unsigned long prevElapsedInStep = now - prevStepStartMs;
   byte targetIdx = 0;
   unsigned long clampedElapsed = 0UL;
   bool found = false;
@@ -232,6 +363,12 @@ void applyAutoConfig(const SignalCfg &cfg, AutoApplyMode mode, unsigned long now
 }
 
 void requestManualPhase(Phase next, unsigned long now) {
+  // A manual clearance is already running: repeated presses must not shorten it.
+  if (transitioning) return;
+  // A manual command cancels any running safe handoff.
+  preludeCount = 0;
+  preludeIdx = 0;
+
   bool crossing = (phase == A_GREEN || phase == A_YELLOW) &&
                   (next == B_GREEN || next == B_YELLOW);
   crossing |= (phase == B_GREEN || phase == B_YELLOW) &&
@@ -265,11 +402,26 @@ unsigned long remainingRoadMs(byte roadIdx, unsigned long elapsed) {
 void reportState(unsigned long now) {
   unsigned long aRem = 0UL;
   unsigned long bRem = 0UL;
+  if (automatic && !transitioning) {
+    advancePrelude(now);
+  }
   if (transitioning) {
     unsigned long el = now - phaseStarted;
     unsigned long rem = el >= clearanceMs ? 0UL : clearanceMs - el;
     aRem = rem;
     bRem = rem;
+  } else if (hasPrelude()) {
+    unsigned long remainingCur = (long)(preludeBoundaryMs - now) >= 0 ? preludeBoundaryMs - now : 0UL;
+    unsigned long futureMs = 0UL;
+    for (byte i = preludeIdx + 1; i < preludeCount; ++i) futureMs += prelude[i].durationMs;
+    unsigned long totalHandoff = remainingCur + futureMs;
+    unsigned long resumeOffset = steps[preludeResumeIndex()].startMs;
+    unsigned long toGreenA = (totalCycleMs + greenStartMs[0] - resumeOffset) % totalCycleMs;
+    unsigned long toGreenB = (totalCycleMs + greenStartMs[1] - resumeOffset) % totalCycleMs;
+    RoadColor pa, pb;
+    roadsForPhase(prelude[preludeIdx].phase, pa, pb);
+    aRem = (pa == COLOR_RED) ? totalHandoff + toGreenA : remainingCur;
+    bRem = (pb == COLOR_RED) ? totalHandoff + toGreenB : remainingCur;
   } else if (automatic) {
     advanceFsm(now);
     unsigned long elapsed = (now - cycleStartMs) % totalCycleMs;
@@ -381,6 +533,7 @@ void loop() {
     transitioning = false;
     showPhase(pendingPhase, now);
   } else if (automatic && !transitioning) {
+    advancePrelude(now);
     advanceFsm(now);
   }
 }

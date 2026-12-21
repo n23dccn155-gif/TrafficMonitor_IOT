@@ -137,6 +137,7 @@ class ViolationEventRecord(models.Model):
     track_id = models.IntegerField()
     vehicle_type = models.CharField(max_length=64, default="vehicle")
     event_timestamp_ms = models.IntegerField()
+    detected_at = models.DateTimeField(null=True, blank=True)
     bbox_xyxy = models.JSONField(default=list)
     scene_config_version = models.IntegerField(default=1)
     signal_source = models.CharField(max_length=64, default="simulation")
@@ -162,6 +163,7 @@ class ViolationEventRecord(models.Model):
             "track_id": self.track_id,
             "vehicle_type": self.vehicle_type,
             "event_timestamp_ms": self.event_timestamp_ms,
+            "detected_at": self.detected_at.isoformat() if self.detected_at else None,
             "bbox_xyxy": self.bbox_xyxy,
             "scene_config_version": self.scene_config_version,
             "signal_source": self.signal_source,

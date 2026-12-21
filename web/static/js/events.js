@@ -10,6 +10,73 @@ function violationRuleLabel(ruleType) {
   return "Vượt Đèn Đỏ";
 }
 
+const vietnamDateTime = new Intl.DateTimeFormat("en-GB", {
+  timeZone: "Asia/Ho_Chi_Minh",
+  day: "2-digit",
+  month: "2-digit",
+  year: "numeric",
+  hour: "2-digit",
+  minute: "2-digit",
+  second: "2-digit",
+  hourCycle: "h23",
+});
+
+function formatVietnamDateTime(milliseconds) {
+  return vietnamDateTime.format(milliseconds).replace(",", "");
+}
+
+function initDashboardClock(element) {
+  if (!element) return;
+  let serverMs = Date.now();
+  let anchorMs = performance.now();
+  let syncing = false;
+
+  function renderClock() {
+    const nowMs = serverMs + performance.now() - anchorMs;
+    element.textContent = formatVietnamDateTime(nowMs);
+    element.dateTime = new Date(nowMs).toISOString();
+  }
+
+  async function syncClock() {
+    if (syncing) return;
+    syncing = true;
+    try {
+      const sentMs = performance.now();
+      const response = await fetch("/api/time/", { cache: "no-store" });
+      if (!response.ok) return;
+      const { server_time_ms: serverTime } = await response.json();
+      const receivedMs = performance.now();
+      if (!Number.isFinite(serverTime)) return;
+      serverMs = serverTime + (receivedMs - sentMs) / 2;
+      anchorMs = receivedMs;
+      renderClock();
+    } catch {
+      // Keep the current clock estimate while the server is unreachable.
+    } finally {
+      syncing = false;
+    }
+  }
+
+  renderClock();
+  syncClock();
+  setInterval(renderClock, 1000);
+  setInterval(syncClock, 60_000);
+  document.addEventListener("visibilitychange", () => {
+    if (!document.hidden) {
+      renderClock();
+      syncClock();
+    }
+  });
+}
+
+function violationTimeLabel(event) {
+  const detectedMs = Date.parse(event.detected_at);
+  if (Number.isFinite(detectedMs)) return formatVietnamDateTime(detectedMs);
+  const savedMs = Date.parse(event.created_at);
+  if (Number.isFinite(savedMs)) return `Đã lưu ${formatVietnamDateTime(savedMs)}`;
+  return "Chưa có ngày giờ";
+}
+
 if (typeof window !== "undefined") {
   window.violationRuleLabel = violationRuleLabel;
 }
@@ -170,11 +237,12 @@ class ViolationEventsManager {
         metaRow.style.display = "flex";
         metaRow.style.alignItems = "center";
         metaRow.style.gap = "6px";
+        metaRow.style.flexWrap = "wrap";
 
         const time = document.createElement("span");
         time.style.color = "var(--text-muted)";
         time.style.fontSize = "0.72rem";
-        time.textContent = `${(ev.event_timestamp_ms / 1000).toFixed(1)}s`;
+        time.textContent = violationTimeLabel(ev);
 
         const review = this._reviewInfo(ev.review_status);
         const reviewBadge = document.createElement("span");
@@ -245,7 +313,7 @@ class ViolationEventsManager {
     }
 
     if (this.timestampEl) {
-      this.timestampEl.textContent = `${(ev.event_timestamp_ms / 1000).toFixed(1)}s`;
+      this.timestampEl.textContent = violationTimeLabel(ev);
     }
 
     if (this.reasonEl) {
@@ -291,7 +359,7 @@ class ViolationEventsManager {
 
     if (title) {
       const ruleText = violationRuleLabel(ev.rule_type || "");
-      title.textContent = `Bằng Chứng: #${ev.track_id} - ${ruleText} @ ${(ev.event_timestamp_ms / 1000).toFixed(1)}s`;
+      title.textContent = `Bằng Chứng: #${ev.track_id} - ${ruleText} · ${violationTimeLabel(ev)}`;
     }
 
     const fullBtn = document.getElementById("lightboxFullBtn");

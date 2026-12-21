@@ -141,6 +141,33 @@ def parse_signal_config(data: Any) -> dict:
     raise ValueError("Chế độ đèn phải là timed hoặc manual")
 
 
+def parse_live_signal_config(data: Any) -> dict:
+    """Parse config for this intersection's live session: exactly two routes A then B.
+
+    The shared FSM still supports 3+ phases (see build_fsm_schedule); this edge only
+    constrains what a live session may load so the Huy06 two-route logic stays intact.
+    """
+    parsed = parse_signal_config(data)
+    if parsed["mode"] == "timed":
+        phases = parsed.get("phases") or []
+        if [p.get("id") for p in phases] != ["A", "B"]:
+            raise ValueError("Phiên live chỉ hỗ trợ hai tuyến A và B theo đúng thứ tự A rồi B")
+    return parsed
+
+
+STATE_ROAD_SEPARATOR = "ALL_RED_AFTER_"
+
+
+def state_road(state_name: str) -> Optional[str]:
+    """Return the route id a phase name belongs to (A_GREEN -> A, ALL_RED_AFTER_B -> B)."""
+    if state_name.startswith(STATE_ROAD_SEPARATOR):
+        return state_name[len(STATE_ROAD_SEPARATOR):]
+    for suffix in ("_GREEN", "_YELLOW"):
+        if state_name.endswith(suffix):
+            return state_name[: -len(suffix)]
+    return None
+
+
 class LiveSignalTimer:
     """Single-axis FSM phase schedule on the run's monotonic clock (ms since start)."""
 
@@ -154,17 +181,22 @@ class LiveSignalTimer:
         self._cycle_start_ms: int = 0
         self._step_index: int = 0
         self._step_end_ms: int = 0
+        # Safe handoff before a forced restart: e.g. B_YELLOW -> ALL_RED_AFTER_B -> A_GREEN.
+        # Entries are (phase_name, duration_ms); the first entry is the active one.
+        self._prelude: Optional[List[tuple[str, int]]] = None
+        self._prelude_boundary_ms: int = 0
+        self._prelude_resume_phase: Optional[str] = None
         self.durations: Optional[Dict[str, int]] = None
         self.configure(config, now_ms)
 
-    def configure(self, config: dict, now_ms: int) -> None:
-        """Apply a new signal configuration safely.
+    def configure(self, config: dict, now_ms: int, *, protect_hardware: bool = True) -> None:
+        """Apply a signal configuration, preserving active clearances for physical lamps.
 
         First replay every phase change already due on the current schedule so a
         late configure() never loses timeline evidence before now_ms.
         """
         self.advance(now_ms)
-        self._apply(config, now_ms)
+        self._apply(config, now_ms, protect_hardware=protect_hardware)
 
     @property
     def paused(self) -> bool:
@@ -202,8 +234,67 @@ class LiveSignalTimer:
 
         return 0, 0
 
-    def _apply(self, config: dict, now_ms: int) -> None:
+    def _build_safe_prelude(
+        self,
+        new_schedule: FSMSchedule,
+        prev_phase: Optional[str],
+        prev_mode: str,
+        prev_schedule: Optional[FSMSchedule],
+        prev_cycle_start: int,
+        prev_step_index: int,
+        now_ms: int,
+    ) -> Optional[List[tuple[str, int]]]:
+        """Phases to run before a fresh cycle starts, when the current lamp conflicts.
+
+        - GREEN on another route: finish with that route's yellow, then its configured
+          all-red clearance, then the new cycle.
+        - YELLOW: finish the remaining yellow (timed) or one configured yellow (manual),
+          then that route's configured all-red clearance, then the new cycle.
+        - An ongoing timed clearance is handled separately by _apply.
+        """
+        if not prev_phase:
+            return None
+        first_step = new_schedule.steps[0]
+        if prev_phase == first_step.state_name:
+            return None
+        prev_road = state_road(prev_phase)
+        if prev_road is None:
+            return None
+        color = "GREEN" if prev_phase.endswith("_GREEN") else (
+            "YELLOW" if prev_phase.endswith("_YELLOW") else "RED"
+        )
+        if color == "RED":
+            return None
+        if color == "GREEN" and prev_road == first_step.phase_id:
+            return None
+        cfg_phase = next((p for p in new_schedule.phases if p.id == prev_road), None)
+        if cfg_phase is None:
+            return None
+        prelude: List[tuple[str, int]] = []
+        if color == "GREEN":
+            yellow_ms = cfg_phase.yellow * 1000
+            if yellow_ms > 0:
+                prelude.append((f"{prev_road}_YELLOW", yellow_ms))
+        else:
+            remaining_ms = cfg_phase.yellow * 1000
+            if (
+                prev_mode == "timed"
+                and prev_schedule is not None
+                and prev_phase.endswith("_YELLOW")
+                and prev_step_index < len(prev_schedule.steps)
+            ):
+                prev_step = prev_schedule.steps[prev_step_index]
+                if prev_step.state_name == prev_phase:
+                    remaining_ms = max(0, prev_cycle_start + prev_step.end_ms - now_ms)
+            if remaining_ms > 0:
+                prelude.append((prev_phase, remaining_ms))
+        if cfg_phase.all_red_after > 0:
+            prelude.append((f"{STATE_ROAD_SEPARATOR}{prev_road}", cfg_phase.all_red_after * 1000))
+        return prelude or None
+
+    def _apply(self, config: dict, now_ms: int, *, protect_hardware: bool) -> None:
         if config["mode"] == "manual":
+            self._prelude = None
             self.mode = "manual"
             self._schedule = None
             self._active_config = None
@@ -220,6 +311,23 @@ class LiveSignalTimer:
         new_schedule = build_fsm_schedule(config["phases"])
         apply_mode = config.get("apply_mode", "next_cycle")
 
+        # A virtual clock can be aligned to a visible external signal immediately.
+        if not protect_hardware and apply_mode == "restart":
+            self._prelude = None
+
+        # A safe handoff is already running: swap the target schedule but keep the
+        # remaining yellow/all-red wait untouched, so repeated applies never shorten it.
+        if self._prelude is not None and apply_mode != "next_cycle":
+            if apply_mode == "restart":
+                self._prelude_resume_phase = None
+            self.mode = "timed"
+            self._pending_schedule = None
+            self._pending_config = None
+            self._schedule = new_schedule
+            self._active_config = dict(config)
+            self.durations = _flat_durations_from_phases(new_schedule.phases)
+            return
+
         # Defer smoothly to start of next cycle if already running in timed mode.
         if self.mode == "timed" and self._schedule is not None and apply_mode == "next_cycle":
             self._pending_schedule = new_schedule
@@ -230,14 +338,22 @@ class LiveSignalTimer:
         prev_schedule = self._schedule
         prev_idx = self._step_index
         prev_cycle_start = self._cycle_start_ms
+        prev_phase = self.timeline.changes[-1].phase if self.timeline.changes else None
+        prev_mode = self.mode
+        active_clearance = (
+            protect_hardware and prev_schedule is not None
+            and prev_phase is not None and prev_phase.startswith(STATE_ROAD_SEPARATOR)
+        )
 
         self.mode = "timed"
         self._pending_schedule = None
         self._pending_config = None
+        self._prelude = None
+        self._prelude_resume_phase = None
 
         # Immediate safe resume (clamp elapsed) vs restart (fresh cycle at A_GREEN)
         # vs transitioning from manual -> timed.
-        if prev_schedule is not None and apply_mode == "immediate":
+        if prev_schedule is not None and apply_mode == "immediate" and not active_clearance:
             prev_step = prev_schedule.steps[prev_idx]
             prev_step_start_ms = prev_cycle_start + prev_step.start_ms
             elapsed_in_step = max(0, now_ms - prev_step_start_ms)
@@ -256,14 +372,40 @@ class LiveSignalTimer:
             self.durations = _flat_durations_from_phases(new_schedule.phases)
             self._record(now_ms, new_step.state_name)
         else:
+            prelude = None
+            if active_clearance:
+                prelude = [(prev_phase, self._step_end_ms - now_ms)]
+                if apply_mode == "immediate":
+                    next_idx = (prev_idx + 1) % len(prev_schedule.steps)
+                    self._prelude_resume_phase = prev_schedule.steps[next_idx].state_name
+            elif protect_hardware:
+                prelude = self._build_safe_prelude(
+                    new_schedule, prev_phase, prev_mode, prev_schedule,
+                    prev_cycle_start, prev_idx, now_ms,
+                )
             self._schedule = new_schedule
             self._active_config = dict(config)
-            self._step_index = 0
-            self._cycle_start_ms = now_ms
-            first_step = new_schedule.steps[0]
-            self._step_end_ms = now_ms + first_step.duration_ms
             self.durations = _flat_durations_from_phases(new_schedule.phases)
-            self._record(now_ms, first_step.state_name)
+            if prelude:
+                self._prelude = prelude
+                self._prelude_boundary_ms = now_ms + prelude[0][1]
+                self._step_index = 0
+                self._cycle_start_ms = now_ms
+                self._step_end_ms = now_ms
+                self._record(now_ms, prelude[0][0])
+            else:
+                self._step_index = 0
+                self._cycle_start_ms = now_ms
+                first_step = new_schedule.steps[0]
+                self._step_end_ms = now_ms + first_step.duration_ms
+                self._record(now_ms, first_step.state_name)
+
+    def _prelude_resume_index(self) -> int:
+        return next(
+            (idx for idx, step in enumerate(self._schedule.steps)
+             if step.state_name == self._prelude_resume_phase),
+            0,
+        )
 
     @property
     def phase(self) -> str:
@@ -280,7 +422,33 @@ class LiveSignalTimer:
     def advance(self, now_ms: int) -> List[str]:
         """Record every scheduled FSM transition up to now_ms at its exact millisecond."""
         changed: List[str] = []
-        while self._schedule is not None and now_ms >= self._step_end_ms:
+        while True:
+            if self._prelude is not None:
+                if now_ms < self._prelude_boundary_ms:
+                    break
+                boundary_ms = self._prelude_boundary_ms
+                self._prelude.pop(0)
+                if self._prelude:
+                    next_phase, next_duration = self._prelude[0]
+                    self._prelude_boundary_ms = boundary_ms + next_duration
+                    previous = self.phase
+                    self._record(boundary_ms, next_phase)
+                    if next_phase != previous:
+                        changed.append(next_phase)
+                else:
+                    # Anchor the selected step at the end of the clearance.
+                    self._prelude = None
+                    self._step_index = self._prelude_resume_index()
+                    step = self._schedule.steps[self._step_index]
+                    self._cycle_start_ms = boundary_ms - step.start_ms
+                    self._step_end_ms = boundary_ms + step.duration_ms
+                    previous = self.phase
+                    self._record(boundary_ms, step.state_name)
+                    if step.state_name != previous:
+                        changed.append(step.state_name)
+                continue
+            if self._schedule is None or now_ms < self._step_end_ms:
+                break
             boundary_ms = self._step_end_ms
             if self._step_index + 1 < len(self._schedule.steps):
                 self._step_index += 1
@@ -304,6 +472,39 @@ class LiveSignalTimer:
         return changed
 
     def state(self, now_ms: int) -> dict:
+        if self._prelude is not None and self._schedule is not None:
+            cur_phase, _ = self._prelude[0]
+            remaining_cur = max(0, self._prelude_boundary_ms - now_ms)
+            future_ms = sum(duration for _, duration in self._prelude[1:])
+            total_handoff_ms = remaining_cur + future_ms
+            cur_road = state_road(cur_phase)
+            resume_offset = self._schedule.steps[self._prelude_resume_index()].start_ms
+            roads: Dict[str, Any] = {}
+            for p in self._schedule.phases:
+                if p.id == cur_road and cur_phase.endswith("_GREEN"):
+                    roads[p.id] = {"phase": "GREEN", "remaining_ms": remaining_cur}
+                elif p.id == cur_road and cur_phase.endswith("_YELLOW"):
+                    roads[p.id] = {"phase": "YELLOW", "remaining_ms": remaining_cur}
+                else:
+                    to_green = (self._schedule.green_start_ms[p.id] - resume_offset) % self._schedule.total_cycle_ms
+                    rem = total_handoff_ms + to_green
+                    roads[p.id] = {"phase": "RED", "remaining_ms": rem}
+            result: Dict[str, Any] = {
+                "mode": self.mode,
+                "phase": self.phase,
+                "remaining_ms": min(info["remaining_ms"] for info in roads.values()),
+                "roads": roads,
+                "paused": False,
+                "warming_up": False,
+                "phases": [p.to_dict() for p in self._schedule.phases],
+                "derived": _derived_from_schedule(self._schedule),
+                "cycle_elapsed_ms": 0,
+                "total_cycle_ms": self._schedule.total_cycle_ms,
+                "pending_config": None,
+            }
+            if self.durations is not None:
+                result["durations"] = dict(self.durations)
+            return result
         if self._schedule is not None:
             elapsed_ms = max(0, now_ms - self._cycle_start_ms)
             ev = self._schedule.evaluate_at(elapsed_ms)

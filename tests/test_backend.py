@@ -604,6 +604,39 @@ def test_round3_views_validation_and_consistency(client, tmp_path):
         assert ok_upload.status_code == 200
         assert (raw_dir / "good.mp4").read_bytes() == valid_bytes
 
+        from monitor.services.video_stream_service import VideoStreamSource
+
+        source = VideoStreamSource.get_instance()
+        try:
+            source.open("good.mp4", start_paused=True)
+            locked_upload = client.post(
+                "/api/videos/upload/",
+                {"file": SimpleUploadedFile("good.mp4", valid_bytes, content_type="video/mp4")},
+            )
+            assert locked_upload.status_code == 409
+            assert "đang mở" in locked_upload.json()["error"]
+            assert source.get_status()["connected"]
+        finally:
+            source.stop()
+
+        sharing_error = PermissionError("File is in use")
+        sharing_error.winerror = 32
+        with patch("monitor.views.os.replace", side_effect=sharing_error):
+            locked_by_other_app = client.post(
+                "/api/videos/upload/",
+                {"file": SimpleUploadedFile("good.mp4", valid_bytes, content_type="video/mp4")},
+            )
+        assert locked_by_other_app.status_code == 409
+        assert locked_by_other_app.json()["error"]
+        assert not list(raw_dir.glob(".upload_*.tmp"))
+        assert (raw_dir / "good.mp4").read_bytes() == valid_bytes
+
+        retried_upload = client.post(
+            "/api/videos/upload/",
+            {"file": SimpleUploadedFile("good.mp4", valid_bytes, content_type="video/mp4")},
+        )
+        assert retried_upload.status_code == 200
+
         corrupt_upload = client.post(
             "/api/videos/upload/",
             {"file": SimpleUploadedFile("good.mp4", b"NOT_A_VIDEO", content_type="video/mp4")},

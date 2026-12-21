@@ -460,7 +460,7 @@ class VideoCanvasPlayer {
       }
 
       // Draw trajectory line
-      if (trk.trajectory_xy && trk.trajectory_xy.length > 1) {
+      if (this.showSceneOverlay && trk.trajectory_xy?.length > 1) {
         this.ctx.beginPath();
         this.ctx.strokeStyle = color;
         this.ctx.lineWidth = 1.5;

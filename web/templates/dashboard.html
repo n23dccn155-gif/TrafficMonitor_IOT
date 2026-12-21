@@ -38,6 +38,10 @@
 
     <!-- Header Actions -->
     <div class="header-actions">
+      <div class="header-clock">
+        <span>Giờ Việt Nam</span>
+        <time id="vietnamClock">--:--:--</time>
+      </div>
       <button class="btn-outline" style="font-size:0.75rem; padding: 4px 8px;" onclick="app.resetToSourceSelection()">
         🔄 Đổi Nguồn
       </button>
@@ -170,9 +174,9 @@
               class="btn-outline overlay-toggle-btn is-visible"
               aria-pressed="true"
               onclick="app.toggleSceneOverlay()"
-              title="Ẩn/hiện Đường A, Đường B, Tim đường, Vạch Stop và Ngã tư (không ảnh hưởng nhận diện xe và bắt vi phạm)"
+              title="Ẩn hoặc hiện đường A/B, tim đường, vạch dừng, vùng ngã tư và quỹ đạo xe"
             >
-              👁 Ẩn đường A/B, Tim, Stop
+              👁 Ẩn đường và quỹ đạo
             </button>
             <span id="trackingControl" style="display:inline-flex; align-items:center; gap:0.5rem;">
               <label style="font-size:0.75rem; color:var(--text-muted);">Hiển thị Box xe:</label>
@@ -382,6 +386,8 @@
   <script src="/static/js/app.js?v={{ static_version }}"></script>
 
   <script>
+    initDashboardClock(document.getElementById("vietnamClock"));
+
     function highlightToolBtn(btn) {
       document.querySelectorAll('.editor-toolbar-row1 .tool-btn').forEach(b => b.classList.remove('active'));
       btn.classList.add('active');

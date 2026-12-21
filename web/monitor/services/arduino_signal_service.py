@@ -10,6 +10,38 @@ from src.traffic_monitor.traffic_rules.schemas import VALID_SIGNAL_PHASES
 
 PHASES = set(VALID_SIGNAL_PHASES)
 PORT_PATTERN = re.compile(r"COM[1-9][0-9]*\Z", re.IGNORECASE)
+AUTO_MODES = {"CYCLE", "NOW", "RESET"}
+# Firmware traffic_signal.ino rejects anything outside these limits.
+AUTO_LIMITS = ((1, 300), (1, 30), (0, 60), (1, 300), (1, 30), (0, 60))
+
+
+def validate_uno_command(command: str) -> str:
+    """Reject a command the firmware cannot parse before it reaches the Serial port.
+
+    Keeps the Uno protocol in one place: STATUS, AUTO with six durations and an
+    optional CYCLE/NOW/RESET token, or MANUAL with a supported phase.
+    """
+    if not isinstance(command, str):
+        raise ValueError("Lệnh Arduino phải là chuỗi")
+    parts = command.strip().split()
+    if parts == ["STATUS"]:
+        return "STATUS"
+    if parts and parts[0] == "MANUAL":
+        if len(parts) != 2 or parts[1] not in PHASES:
+            raise ValueError("Lệnh MANUAL không hợp lệ")
+        return " ".join(parts)
+    if parts and parts[0] == "AUTO":
+        if len(parts) not in (7, 8):
+            raise ValueError("AUTO cần đúng sáu thời lượng và một chế độ tùy chọn")
+        if len(parts) == 8 and parts[7] not in AUTO_MODES:
+            raise ValueError("Chế độ AUTO phải là CYCLE, NOW hoặc RESET")
+        for token, (lower, upper) in zip(parts[1:7], AUTO_LIMITS):
+            if not token.isdigit():
+                raise ValueError("Thời lượng AUTO phải là số nguyên không âm")
+            if not lower <= int(token) <= upper:
+                raise ValueError(f"Thời lượng AUTO phải nằm trong {lower}-{upper} giây")
+        return " ".join(parts)
+    raise ValueError(f"Lệnh Arduino không hợp lệ: {command[:60]}")
 
 
 def parse_state(line: str) -> dict:
@@ -140,6 +172,7 @@ class ArduinoSignalService:
                 raise
 
     def _exchange(self, command: str):
+        command = validate_uno_command(command)
         if self._serial is None or not self._serial.is_open:
             self._close()
             raise ConnectionError("Arduino is not connected")

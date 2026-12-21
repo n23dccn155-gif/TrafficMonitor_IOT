@@ -258,3 +258,59 @@ def test_serial_service_close_oserror_does_not_mask_write_error(monkeypatch):
         service.command("STATUS")
     assert service._serial is None
     assert service.is_connected() is False
+
+
+def test_validate_uno_command_matches_firmware_grammar():
+    from monitor.services.arduino_signal_service import validate_uno_command
+
+    assert validate_uno_command("STATUS") == "STATUS"
+    assert validate_uno_command("MANUAL B_GREEN") == "MANUAL B_GREEN"
+    for phase in ("A_GREEN", "A_YELLOW", "ALL_RED_AFTER_A", "B_GREEN", "B_YELLOW",
+                  "ALL_RED_AFTER_B", "ALL_RED", "ALL_YELLOW"):
+        assert validate_uno_command(f"MANUAL {phase}") == f"MANUAL {phase}"
+    assert validate_uno_command("AUTO 40 2 3 20 2 6 CYCLE") == "AUTO 40 2 3 20 2 6 CYCLE"
+    assert validate_uno_command("AUTO 40 2 0 20 2 0") == "AUTO 40 2 0 20 2 0"
+    assert validate_uno_command("AUTO 1 1 0 1 1 0 RESET") == "AUTO 1 1 0 1 1 0 RESET"
+
+    for bad in (
+        "", "AUTO", "AUTO 40 2 3 20 2", "AUTO 40 2 3 20 2 6 EXTRA",
+        "AUTO 40 2 3 20 2 6 BAD", "AUTO 0 2 3 20 2 6", "AUTO 40 31 3 20 2 6",
+        "AUTO 40 2 61 20 2 6", "AUTO 40 2 -1 20 2 6", "AUTO 40 2 3 20 2 6; RESET",
+        "MANUAL", "MANUAL A_GREEN;B_GREEN", "MANUAL UNKNOWN", "REBOOT",
+    ):
+        with pytest.raises(ValueError):
+            validate_uno_command(bad)
+    with pytest.raises(ValueError):
+        validate_uno_command(None)
+
+
+def test_serial_service_rejects_invalid_command_without_writing(monkeypatch):
+    class FakeSerial:
+        is_open = True
+
+        def __init__(self, *args, **kwargs):
+            self.commands = []
+
+        def reset_input_buffer(self):
+            pass
+
+        def write(self, data):
+            self.commands.append(data.decode("ascii").strip())
+
+        def readline(self):
+            return b"STATE A_GREEN 40000 45000 40 2 3 20 2 6 AUTO 0\n"
+
+        def close(self):
+            self.is_open = False
+
+    monkeypatch.setitem(sys.modules, "serial", SimpleNamespace(Serial=lambda *a, **k: FakeSerial()))
+    monkeypatch.setattr("monitor.services.arduino_signal_service.time.sleep", lambda _: None)
+    service = ArduinoSignalService()
+    service.connect("COM3")
+    port = service._serial
+    with pytest.raises(ValueError):
+        service.command("MANUAL A_GREEN;B_GREEN")
+    with pytest.raises(ValueError):
+        service.command("AUTO 999 2 3 20 2 6 CYCLE")
+    assert port.commands == ["STATUS"]
+    assert service.is_connected() is True

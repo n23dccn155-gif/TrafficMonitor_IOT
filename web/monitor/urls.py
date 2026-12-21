@@ -5,6 +5,7 @@ from . import views
 
 urlpatterns = [
     path("", views.index_view, name="dashboard"),
+    path("api/time/", views.server_time_api, name="server_time"),
     # Video APIs
     path("api/videos/", views.video_list_api, name="video_list"),
     path("api/videos/upload/", views.video_upload_api, name="video_upload"),

@@ -373,7 +373,10 @@ def test_live_vehicle_crossing_red_line_saves_current_frame_evidence(tmp_path):
             assert (tmp_path / "evidence" / f"{event.event_id}_crop.jpg").is_file()
             assert fake_model.calls >= 4
             assert status_after["event_count"] == 1
-            assert any(item["event_id"] == event.event_id for item in status_after["live_violations"])
+            live_event = next(item for item in status_after["live_violations"] if item["event_id"] == event.event_id)
+            assert event.detected_at is not None and event.detected_at <= event.created_at
+            assert live_event["detected_at"] == event.to_dict()["detected_at"]
+            assert live_event["event_timestamp_ms"] == event.event_timestamp_ms
             assert "camera" in status_after
     finally:
         manager.stop()
@@ -1141,3 +1144,118 @@ def test_live_post_processing_error_reports_step_and_keeps_model():
         manager._model, manager._model_error, manager._model_backend = prev[0], prev[1], prev[2]
         if not prev[3]:
             manager._model_ready.clear()
+
+
+THREE_PHASE_SIGNAL = {
+    "mode": "timed",
+    "apply_mode": "restart",
+    "phases": [
+        {"id": "A", "green": 10, "yellow": 2, "allRedAfter": 2},
+        {"id": "B", "green": 8, "yellow": 2, "allRedAfter": 1},
+        {"id": "C", "green": 6, "yellow": 2, "allRedAfter": 3},
+    ],
+}
+
+
+@pytest.mark.django_db(transaction=True)
+def test_live_apis_reject_non_ab_phase_array_without_touching_session(client):
+    camera = DroidCamManager.get_instance()
+    camera.connect("mock://droidcam")
+    scene = SceneConfigRecord.objects.create(
+        scene_id="scene_ab_guard", source_id="live", version=1,
+        data_json={
+            "scene_id": "scene_ab_guard", "source_id": "live",
+            "reference_size": [640, 480], "roads": {},
+        },
+    )
+    manager = LiveProcessingManager.get_instance()
+    manager.stop()
+    try:
+        with patch.object(manager, "prepare"), patch.object(LiveProcessingManager, "_worker"):
+            started = client.post(
+                "/api/live/processing/",
+                data=json.dumps({
+                    "scene_config_id": scene.scene_id,
+                    "signal": {"mode": "manual", "phase": "A_GREEN"},
+                }),
+                content_type="application/json",
+            )
+            assert started.status_code == 202, started.content
+            run_id = started.json()["run_id"]
+            phase_before = manager.signal_timer.phase
+
+            bad_phase = client.post(
+                "/api/live/phase/", data=json.dumps(THREE_PHASE_SIGNAL),
+                content_type="application/json",
+            )
+            assert bad_phase.status_code == 400
+            assert manager.signal_timer.phase == phase_before
+
+            bad_start = client.post(
+                "/api/live/processing/",
+                data=json.dumps({"scene_config_id": scene.scene_id, "signal": THREE_PHASE_SIGNAL}),
+                content_type="application/json",
+            )
+            assert bad_start.status_code == 400
+            assert manager.run_id == run_id
+            assert manager.signal_timer.phase == phase_before
+    finally:
+        manager.stop()
+        camera.stop()
+
+
+@pytest.mark.django_db
+def test_scene_save_and_event_review_require_local_json(client):
+    payload = json.dumps({"source_id": "live", "scene_id": "s_local", "roads": {}})
+    remote = client.post(
+        "/api/scene-configs/", data=payload, content_type="application/json",
+        REMOTE_ADDR="10.0.0.7",
+    )
+    assert remote.status_code == 403
+    remote_review = client.post(
+        "/api/events/whatever/review/", data=json.dumps({"review_status": "confirmed"}),
+        content_type="application/json", REMOTE_ADDR="10.0.0.7",
+    )
+    assert remote_review.status_code == 403
+
+    wrong_type = client.post("/api/scene-configs/", data=payload, content_type="text/plain")
+    assert wrong_type.status_code == 415
+    wrong_type_review = client.post(
+        "/api/events/whatever/review/", data=json.dumps({"review_status": "confirmed"}),
+        content_type="text/plain",
+    )
+    assert wrong_type_review.status_code == 415
+
+
+@pytest.mark.parametrize(("connected", "expected_phase", "a_remaining"), [
+    (False, "A_GREEN", 25000),
+    (True, "B_YELLOW", 5000),
+])
+def test_live_apply_now_uses_handoff_only_with_arduino(client, connected, expected_phase, a_remaining):
+    manager = LiveProcessingManager()
+    manager.status = "RUNNING"
+    manager.timeline = SignalTimeline(timeline_id="live_handoff", version=1, video_id="live", mode="live", changes=[])
+    manager.signal_timer = LiveSignalTimer(manager.timeline, {"mode": "manual", "phase": "B_GREEN"})
+    config = {
+        "mode": "timed", "apply_mode": "restart",
+        "green_a": 25, "yellow_a": 3, "all_red_after_a": 2,
+        "green_b": 29, "yellow_b": 3, "all_red_after_b": 2,
+    }
+    fake_arduino = SimpleNamespace(is_connected=lambda: connected)
+    with (
+        patch.object(LiveProcessingManager, "get_instance", return_value=manager),
+        patch.object(ArduinoSignalService, "get_instance", return_value=fake_arduino),
+        patch.object(manager, "_run_ms", return_value=5000),
+    ):
+        response = client.post("/api/live/phase/", data=config, content_type="application/json")
+    assert response.status_code == 200
+    state = response.json()
+    assert state["phase"] == expected_phase
+    assert state["roads"]["A"]["remaining_ms"] == a_remaining
+    assert state["derived"]["total_cycle_sec"] == 64
+    assert state["derived"]["red_a"] == 36
+    assert state["derived"]["red_b"] == 32
+    if not connected:
+        assert manager.timeline.get_phase_at(4999) == "B_GREEN"
+        assert manager.timeline.get_phase_at(5000) == "A_GREEN"
+        assert manager.signal_timer.advance(33000) == ["A_YELLOW", "ALL_RED_AFTER_A"]

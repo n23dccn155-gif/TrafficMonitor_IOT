@@ -19,6 +19,7 @@ function createElement(tag = "div", id = null) {
     src: "",
     href: "",
     download: "",
+    listeners: {},
     classList: {
       add(name) { classes.add(name); },
       remove(name) { classes.delete(name); },
@@ -30,7 +31,7 @@ function createElement(tag = "div", id = null) {
       contains(name) { return classes.has(name); },
     },
     appendChild(child) { el.children.push(child); return child; },
-    addEventListener() {},
+    addEventListener(name, handler) { el.listeners[name] = handler; },
     setAttribute() {},
     closest() { return null; },
   };
@@ -71,9 +72,11 @@ vm.runInThisContext(fs.readFileSync(path.join(__dirname, "../web/static/js/event
 
 async function main() {
   const syncedPlayers = [];
+  const seekPositions = [];
   const player = {
     liveMode: false,
     setViolationEvents(events) { syncedPlayers.push(events); },
+    seek(positionMs) { seekPositions.push(positionMs); },
   };
   const manager = new ViolationEventsManager(player);
 
@@ -84,6 +87,8 @@ async function main() {
     vehicle_type: malicious,
     rule_type: "red_light",
     event_timestamp_ms: 1000,
+    detected_at: "2026-12-20T17:15:42+00:00",
+    created_at: "2026-12-20T17:15:45+00:00",
     reason: `<script>alert("xss")</script>`,
     full_image_path: "/media/evidence/ev1_full.jpg",
     crop_image_path: "/media/evidence/ev1_crop.jpg",
@@ -93,6 +98,12 @@ async function main() {
   manager.activeEventId = event.event_id;
 
   manager.render();
+  assert.equal(document.getElementById("latestTimestamp").textContent, "21/12/2026 00:15:42");
+  const row = document.getElementById("violationHistoryList").children[0];
+  assert.equal(row.children[1].children[0].textContent, "21/12/2026 00:15:42");
+  row.listeners.click();
+  assert.deepEqual(seekPositions, [1000]);
+  assert.equal(violationTimeLabel({ created_at: event.created_at }), "Đã lưu 21/12/2026 00:15:45");
 
   manager.openLightbox();
   const img = document.getElementById("lightboxImg");
@@ -106,6 +117,7 @@ async function main() {
   // Server strings are inserted as text, never parsed as markup, and title is Vietnamese.
   assert.equal(title.textContent.startsWith("Bằng Chứng:"), true);
   assert.equal(title.textContent.includes("Vượt Đèn Đỏ"), true);
+  assert.equal(title.textContent.includes("21/12/2026 00:15:42"), true);
   assert.equal(details.children[0].textContent, `<script>alert("xss")</script>`);
   assert.equal(details.children[1].textContent.includes(malicious), true);
   for (const value of innerHTMLAssignments) {

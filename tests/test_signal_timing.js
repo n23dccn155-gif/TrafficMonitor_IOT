@@ -134,11 +134,16 @@ async function main() {
   assert.equal(getEl("bulbA_green_count").textContent, "40");
   assert.equal(getEl("bulbB_red_count").textContent, "45");
 
-  // Clicking Apply Now mid-B_GREEN restarts cleanly from A_GREEN!
+  // Clicking Apply Now mid-B_GREEN must hand off safely: B yellow -> all-red B -> A green.
   fakeNow += 50000;
   panel._tickTimedCycle(fakeNow);
   assert.equal(panel.currentPhase, "B_GREEN");
   assert.equal(panel.applyTimedConfig("restart", fakeNow), true);
+  assert.equal(panel.currentPhase, "B_YELLOW");
+  assert.equal(getEl("bulbB_yellow_count").textContent, "2");
+  assert.equal(getEl("bulbA_red_count").textContent, "8");
+  fakeNow += 8000;
+  panel._tickTimedCycle(fakeNow);
   assert.equal(panel.currentPhase, "A_GREEN");
   assert.equal(getEl("bulbA_green_count").textContent, "40");
   assert.equal(getEl("bulbB_red_count").textContent, "45");
@@ -278,6 +283,58 @@ async function main() {
     green_a: 40, yellow_a: 2, all_red_after_a: 3,
     green_b: 20, yellow_b: 2, all_red_after_b: 6,
   });
+
+  // 8) TG1-TG5: tổng chu kỳ, tổng đỏ từng tuyến, mốc B xanh và đếm ngược qua hai chu kỳ.
+  const TG = [
+    ["TG1", 25, 3, 2, 29, 3, 2, 64, 36, 32],
+    ["TG2", 25, 3, 0, 29, 3, 0, 60, 32, 28],
+    ["TG3", 25, 3, 1, 29, 3, 4, 65, 37, 33],
+    ["TG4", 25, 3, 0, 29, 3, 2, 62, 34, 30],
+    ["TG5", 25, 3, 2, 29, 3, 0, 62, 34, 30],
+  ];
+  const tgPhases = (ga, ya, ra, gb, yb, rb) => [
+    { id: "A", green: ga, yellow: ya, allRedAfter: ra },
+    { id: "B", green: gb, yellow: yb, allRedAfter: rb },
+  ];
+  for (const [name, ga, ya, ra, gb, yb, rb, total, redA, redB] of TG) {
+    const fsm = new IntersectionFSM(tgPhases(ga, ya, ra, gb, yb, rb), 0);
+    const d = fsm.getDerived();
+    assert.equal(d.totalCycleSec, total, name);
+    assert.equal(d.redA, redA, name);
+    assert.equal(d.redB, redB, name);
+    const bGreenMs = (ga + ya + ra) * 1000;
+    assert.notEqual(fsm.evaluateAt(bGreenMs - 1).phase, "B_GREEN", name);
+    const evB = fsm.evaluateAt(bGreenMs);
+    assert.equal(evB.phase, "B_GREEN", name);
+    assert.equal(evB.roads.B.remainingSec, gb, name);
+    assert.equal(evB.roads.A.remainingMs, (redA - ra) * 1000, name);
+  }
+  // TG4 và TG5 cùng tổng nhưng B xanh lần lượt tại 28s và 30s (không tráo/gộp đỏ chung).
+  const tg4 = new IntersectionFSM(tgPhases(25, 3, 0, 29, 3, 2), 0);
+  const tg5 = new IntersectionFSM(tgPhases(25, 3, 2, 29, 3, 0), 0);
+  assert.equal(tg4.evaluateAt(28000).phase, "B_GREEN");
+  assert.equal(tg5.evaluateAt(28000).phase, "ALL_RED_AFTER_A");
+  assert.equal(tg5.evaluateAt(30000).phase, "B_GREEN");
+
+  // 9) Restart khi B đang xanh: qua vàng B, đỏ chung B, rồi mới A xanh (không hai xanh).
+  const h = new IntersectionFSM(tgPhases(5, 2, 1, 4, 1, 2), 0);
+  assert.equal(h.evaluateAt(9000).phase, "B_GREEN");
+  h.scheduleConfig(tgPhases(40, 2, 3, 20, 2, 6), 9000, "restart");
+  let evH = h.evaluateAt(9000);
+  assert.equal(evH.phase, "B_YELLOW");
+  assert.equal(evH.roads.B.remainingSec, 2);
+  assert.equal(evH.roads.A.remainingSec, 8);
+  evH = h.evaluateAt(11000);
+  assert.equal(evH.phase, "ALL_RED_AFTER_B");
+  assert.equal(evH.roads.A.remainingSec, 6);
+  assert.equal(evH.roads.B.remainingSec, 51);
+  // Bấm restart lặp trong lúc chờ không được rút ngắn thời gian chờ.
+  h.scheduleConfig(tgPhases(40, 2, 3, 20, 2, 6), 10000, "restart");
+  assert.equal(h.evaluateAt(16999).phase, "ALL_RED_AFTER_B");
+  evH = h.evaluateAt(17000);
+  assert.equal(evH.phase, "A_GREEN");
+  assert.equal(evH.roads.A.remainingSec, 40);
+  assert.equal(evH.roads.B.remainingSec, 45);
 
   console.log("single-axis 6-state FSM, exact countdowns, pendingConfig, drift-free clock, and manual control OK");
 }

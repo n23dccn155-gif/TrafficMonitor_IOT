@@ -20,7 +20,9 @@ from django.conf import settings
 from django.db import IntegrityError, transaction
 from django.http import Http404, HttpResponse, JsonResponse, StreamingHttpResponse
 from django.shortcuts import render
+from django.utils import timezone
 from django.views.decorators.csrf import csrf_exempt
+from django.views.decorators.http import require_GET
 
 from src.traffic_monitor.traffic_rules.engine import RuleEngine
 from src.traffic_monitor.traffic_rules.schemas import SceneConfig, SignalTimeline
@@ -47,6 +49,7 @@ from .services.video_service import (
     list_raw_videos,
     stream_video_with_range,
 )
+from .services.video_stream_service import VideoStreamSource
 
 
 SAFE_UPLOAD_NAME_RE = re.compile(r"^[A-Za-z0-9._ -]+$")
@@ -138,6 +141,14 @@ def index_view(request):
     return render(request, "dashboard.html", {"static_version": _static_version()})
 
 
+@require_GET
+def server_time_api(request):
+    return JsonResponse(
+        {"server_time_ms": time.time_ns() // 1_000_000},
+        headers={"Cache-Control": "no-store"},
+    )
+
+
 # --- VIDEO APIS ---
 
 def video_list_api(request):
@@ -172,6 +183,13 @@ def video_upload_api(request):
         return JsonResponse({"error": "Video file exceeds maximum size limit (500MB)"}, status=400)
 
     dest_path = settings.DATA_RAW_DIR / clean_filename
+    playback_status = VideoStreamSource.get_instance().get_status()
+    if playback_status["connected"] and Path(playback_status["url"]) == Path(clean_filename):
+        return JsonResponse({
+            "error": "Video trùng tên đang mở. Hãy chọn video có sẵn từ danh sách, "
+                     "bấm Đổi Nguồn để đóng phiên đang phát, hoặc đổi tên file rồi tải lại."
+        }, status=409)
+
     tmp_path = None
     try:
         written_bytes = 0
@@ -198,6 +216,15 @@ def video_upload_api(request):
 
         os.replace(tmp_path, dest_path)
         tmp_path = None
+    except PermissionError as exc:
+        if getattr(exc, "winerror", None) in {32, 33}:
+            return JsonResponse({
+                "error": "File MP4 đang được ứng dụng khác sử dụng. Hãy đóng file hoặc đổi tên rồi tải lại."
+            }, status=409)
+        return JsonResponse({
+            "error": "Windows không cho phép lưu hoặc ghi đè file MP4. "
+                     "Nếu file đang mở, hãy đóng file hoặc tải lại dưới tên khác."
+        }, status=403)
     finally:
         if tmp_path is not None and tmp_path.exists():
             try:
@@ -308,6 +335,9 @@ def tracking_runs_api(request):
 @csrf_exempt
 def scene_configs_api(request):
     if request.method == "POST":
+        error = _require_local_control(request, require_json=True)
+        if error:
+            return error
         data, error = _parse_json_object(request)
         if error:
             return error
@@ -623,6 +653,7 @@ def rules_run_api(request):
     # Execute RuleEngine
     engine = RuleEngine(scene=scene, timeline=timeline, rule_run_id=rule_run_id)
     generated_events = engine.process_tracks_file(tracks_file)
+    detected_at = timezone.now()
 
     # Determine source video for evidence capture (rejects path traversal).
     try:
@@ -660,6 +691,7 @@ def rules_run_api(request):
                 "track_id": ev.track_id,
                 "vehicle_type": ev.vehicle_type,
                 "event_timestamp_ms": ev.event_timestamp_ms,
+                "detected_at": detected_at,
                 "bbox_xyxy": ev.bbox_xyxy,
                 "scene_config_version": ev.scene_config_version,
                 "signal_source": ev.signal_source,
@@ -706,6 +738,9 @@ def events_list_api(request):
 def event_review_api(request, event_id: str):
     if request.method not in ("PATCH", "POST"):
         return JsonResponse({"error": "PATCH or POST required"}, status=405)
+    error = _require_local_control(request, require_json=True)
+    if error:
+        return error
 
     try:
         rec = ViolationEventRecord.objects.get(event_id=event_id)

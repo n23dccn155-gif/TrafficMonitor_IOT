@@ -13,6 +13,7 @@ from pathlib import Path
 import cv2
 from django.conf import settings
 from django.db import close_old_connections
+from django.utils import timezone
 
 from src.traffic_monitor.model_assets import ensure_official_weights
 from src.traffic_monitor.traffic_rules.engine import RuleEngine
@@ -25,7 +26,7 @@ from .video_stream_service import VideoStreamSource
 from .video_service import get_safe_video_path
 from .arduino_signal_service import ArduinoSignalService
 from .evidence_service import render_violation_evidence_from_frame
-from .live_signal_timer import LiveSignalTimer, parse_signal_config
+from .live_signal_timer import LiveSignalTimer, parse_live_signal_config
 from .input_optimizer import (
     LIVE_DETECT_CLASSES, LIVE_NEW_TRACK_CONF, LIVE_SMOOTH_ALPHA, MAX_CPU_IMGSZ,
     TABLETOP_PROXY_CLASSES, VEHICLE_CLASSES, ReferenceCarScale, TabletopRoadDetector,
@@ -214,7 +215,7 @@ class LiveProcessingManager:
                 camera = DroidCamManager.get_instance()
                 if not camera.get_status()["connected"]:
                     raise ValueError("Camera chưa có khung hình mới. Hãy kết nối lại trước khi chạy nhận diện.")
-                parsed_signal = parse_signal_config(signal_config)
+                parsed_signal = parse_live_signal_config(signal_config)
 
             self.stop()
             self.prepare()
@@ -317,9 +318,11 @@ class LiveProcessingManager:
                 item = ev_queue.get()
                 if item is None:
                     break
-                event, frame_copy, run_record, reference_size = item
+                event, frame_copy, run_record, reference_size, detected_at = item
                 try:
-                    created = self._save_event(event, frame_copy, run_record, reference_size)
+                    created = self._save_event(
+                        event, frame_copy, run_record, reference_size, detected_at=detected_at
+                    )
                     if created:
                         with self._lock:
                             if self.run_id == run_id:
@@ -336,11 +339,14 @@ class LiveProcessingManager:
 
     def set_signal(self, signal_config: dict) -> bool:
         """Change timer durations or switch to a manual phase during a live run."""
-        signal_config = parse_signal_config(signal_config)
+        signal_config = parse_live_signal_config(signal_config)
+        protect_hardware = ArduinoSignalService.get_instance().is_connected()
         with self._lock:
             if self.signal_timer is None or self.status not in {"STARTING", "RUNNING"}:
                 return False
-            self.signal_timer.configure(signal_config, self._run_ms())
+            self.signal_timer.configure(
+                signal_config, self._run_ms(), protect_hardware=protect_hardware
+            )
             return True
 
     def _signal_worker(self, stop_event):
@@ -365,7 +371,7 @@ class LiveProcessingManager:
                     sent_phase = phase
                     with self._lock:
                         self.signal_warning = ""
-                except (ConnectionError, OSError) as exc:
+                except (ConnectionError, OSError, ValueError) as exc:
                     with self._lock:
                         self.signal_warning = f"Arduino không theo được timer: {exc}"
             stop_event.wait(0.05)
@@ -860,6 +866,7 @@ class LiveProcessingManager:
                     events = [] if (enforcement_paused or frame_failed) else engine.process_frame(TrackFrame.from_dict(frame_data))
                 current_boxes = {track["track_id"]: track["bbox_xyxy"] for track in tracks}
                 if events:
+                    detected_at = timezone.now()
                     known_ids = {item["event_id"] for item in self.live_violations}
                     new_live_items = []
                     events_to_persist = []
@@ -880,6 +887,7 @@ class LiveProcessingManager:
                                 "track_id": event.track_id,
                                 "vehicle_type": event.vehicle_type,
                                 "event_timestamp_ms": event.event_timestamp_ms,
+                                "detected_at": detected_at.isoformat(),
                                 "reason": event.reason,
                                 "review_status": "pending",
                             })
@@ -899,10 +907,12 @@ class LiveProcessingManager:
                         if ev_queue is not None:
                             ev_frame = source_frame.copy()
                             for event in events_to_persist:
-                                ev_queue.put((event, ev_frame, run_record, scene.reference_size))
+                                ev_queue.put((event, ev_frame, run_record, scene.reference_size, detected_at))
                         else:
                             for event in events_to_persist:
-                                if self._save_event(event, source_frame, run_record, scene.reference_size):
+                                if self._save_event(
+                                    event, source_frame, run_record, scene.reference_size, detected_at=detected_at
+                                ):
                                     with self._lock:
                                         self.event_count += 1
                 frame_index += 1
@@ -915,7 +925,7 @@ class LiveProcessingManager:
             close_old_connections()
 
     @staticmethod
-    def _save_event(event, frame, run_record, reference_size=None) -> bool:
+    def _save_event(event, frame, run_record, reference_size=None, *, detected_at=None) -> bool:
         """Write evidence shared with MP4 analysis; returns True for a new record."""
         full_url, crop_url = render_violation_evidence_from_frame(
             frame=frame,
@@ -931,6 +941,7 @@ class LiveProcessingManager:
             "rule_type": event.rule_type, "track_id": event.track_id,
             "vehicle_type": event.vehicle_type,
             "event_timestamp_ms": event.event_timestamp_ms,
+            "detected_at": detected_at,
             "bbox_xyxy": event.bbox_xyxy,
             "scene_config_version": event.scene_config_version,
             "signal_source": event.signal_source, "reason": event.reason,

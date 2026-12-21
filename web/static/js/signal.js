@@ -52,6 +52,48 @@ class IntersectionFSM {
     this.cycleStartMs = nowMs;
     this.stepIndex = 0;
     this.stepEndMs = nowMs + this.schedule.steps[0].durationMs;
+    // Safe handoff before a forced restart: e.g. B_YELLOW -> ALL_RED_AFTER_B -> A_GREEN.
+    // Entries are { phase, durationMs }; the first entry is the active one.
+    this.prelude = null;
+    this.preludeBoundaryMs = 0;
+  }
+
+  static stateRoad(stateName) {
+    if (stateName.startsWith("ALL_RED_AFTER_")) return stateName.slice("ALL_RED_AFTER_".length);
+    if (stateName.endsWith("_GREEN")) return stateName.slice(0, -"_GREEN".length);
+    if (stateName.endsWith("_YELLOW")) return stateName.slice(0, -"_YELLOW".length);
+    return null;
+  }
+
+  _buildSafePrelude(nextSchedule, nowMs) {
+    const prevStep = this.schedule.steps[this.stepIndex];
+    const firstStep = nextSchedule.steps[0];
+    if (!prevStep || prevStep.stateName === firstStep.stateName) return null;
+    const prevRoad = IntersectionFSM.stateRoad(prevStep.stateName);
+    if (!prevRoad) return null;
+    const isGreen = prevStep.stateName.endsWith("_GREEN");
+    const isYellow = prevStep.stateName.endsWith("_YELLOW");
+    if (!isGreen && !isYellow) return null;
+    if (isGreen && prevRoad === firstStep.phaseId) return null;
+    const cfgPhase = nextSchedule.phases.find((p) => p.id === prevRoad);
+    if (!cfgPhase) return null;
+
+    const prelude = [];
+    if (isGreen) {
+      if (cfgPhase.yellow > 0) prelude.push({ phase: `${prevRoad}_YELLOW`, durationMs: cfgPhase.yellow * 1000 });
+    } else {
+      let remainingMs = cfgPhase.yellow * 1000;
+      if (prevStep.stateName === `${prevRoad}_YELLOW`) {
+        const start = this.cycleStartMs + prevStep.startMs;
+        const elapsed = Math.max(0, nowMs - start);
+        remainingMs = Math.max(0, prevStep.durationMs - elapsed);
+      }
+      if (remainingMs > 0) prelude.push({ phase: prevStep.stateName, durationMs: remainingMs });
+    }
+    if (cfgPhase.allRedAfter > 0) {
+      prelude.push({ phase: `ALL_RED_AFTER_${prevRoad}`, durationMs: cfgPhase.allRedAfter * 1000 });
+    }
+    return prelude.length ? prelude : null;
   }
 
   static validatePhases(phases) {
@@ -199,6 +241,7 @@ class IntersectionFSM {
 
   reset(nowMs = Date.now()) {
     this.pendingSchedule = null;
+    this.prelude = null;
     this.cycleStartMs = nowMs;
     this.stepIndex = 0;
     this.stepEndMs = nowMs + this.schedule.steps[0].durationMs;
@@ -206,7 +249,27 @@ class IntersectionFSM {
 
   advance(nowMs = Date.now()) {
     const changed = [];
-    while (nowMs >= this.stepEndMs) {
+    for (;;) {
+      if (this.prelude) {
+        if (nowMs < this.preludeBoundaryMs) break;
+        const boundaryMs = this.preludeBoundaryMs;
+        this.prelude.shift();
+        if (this.prelude.length) {
+          const next = this.prelude[0];
+          this.preludeBoundaryMs = boundaryMs + next.durationMs;
+          changed.push({ atMs: boundaryMs, phase: next.phase });
+        } else {
+          // Handoff finished: start the new cycle atomically at the boundary.
+          this.prelude = null;
+          this.cycleStartMs = boundaryMs;
+          this.stepIndex = 0;
+          const step = this.schedule.steps[0];
+          this.stepEndMs = boundaryMs + step.durationMs;
+          changed.push({ atMs: boundaryMs, phase: step.stateName });
+        }
+        continue;
+      }
+      if (nowMs < this.stepEndMs) break;
       const boundaryMs = this.stepEndMs;
       if (this.stepIndex + 1 < this.schedule.steps.length) {
         this.stepIndex += 1;
@@ -234,9 +297,26 @@ class IntersectionFSM {
       return { applied: false, pending: true };
     }
 
-    if (applyMode === "restart") {
+    // A safe handoff is already running: swap the target schedule but keep the
+    // remaining yellow/all-red wait, so repeated applies never shorten it.
+    if (this.prelude) {
       this.schedule = nextSchedule;
       this.pendingSchedule = null;
+      return { applied: true, pending: false, handoff: true };
+    }
+
+    if (applyMode === "restart") {
+      const prelude = this._buildSafePrelude(nextSchedule, nowMs);
+      this.schedule = nextSchedule;
+      this.pendingSchedule = null;
+      if (prelude) {
+        this.prelude = prelude;
+        this.preludeBoundaryMs = nowMs + prelude[0].durationMs;
+        this.cycleStartMs = nowMs;
+        this.stepIndex = 0;
+        this.stepEndMs = nowMs;
+        return { applied: true, pending: false, handoff: true };
+      }
       this.cycleStartMs = nowMs;
       this.stepIndex = 0;
       this.stepEndMs = nowMs + nextSchedule.steps[0].durationMs;
@@ -285,8 +365,43 @@ class IntersectionFSM {
     return { applied: true, pending: false };
   }
 
+  _evaluatePrelude(nowMs) {
+    const cur = this.prelude[0];
+    const remainingCur = Math.max(0, this.preludeBoundaryMs - nowMs);
+    const futureMs = this.prelude.slice(1).reduce((sum, item) => sum + item.durationMs, 0);
+    const totalHandoffMs = remainingCur + futureMs;
+    const curRoad = IntersectionFSM.stateRoad(cur.phase);
+    const roads = {};
+    for (const p of this.schedule.phases) {
+      if (p.id === curRoad && cur.phase.endsWith("_GREEN")) {
+        roads[p.id] = { phase: "GREEN", remainingMs: remainingCur, remainingSec: Math.ceil(remainingCur / 1000) };
+      } else if (p.id === curRoad && cur.phase.endsWith("_YELLOW")) {
+        roads[p.id] = { phase: "YELLOW", remainingMs: remainingCur, remainingSec: Math.ceil(remainingCur / 1000) };
+      } else {
+        let remMs = totalHandoffMs + (this.schedule.greenStartMs[p.id] || 0);
+        if (remMs === 0) remMs = this.schedule.totalCycleMs;
+        roads[p.id] = { phase: "RED", remainingMs: remMs, remainingSec: Math.ceil(remMs / 1000) };
+      }
+    }
+    return {
+      phase: cur.phase,
+      step: this.schedule.steps[0],
+      cycleElapsedMs: 0,
+      totalCycleMs: this.schedule.totalCycleMs,
+      roads,
+    };
+  }
+
   evaluateAt(nowMs = Date.now()) {
     this.advance(nowMs);
+    if (this.prelude) {
+      const ev = this._evaluatePrelude(nowMs);
+      return {
+        ...ev,
+        derived: this.getDerived(),
+        pendingConfig: null,
+      };
+    }
     const elapsedMs = Math.max(0, nowMs - this.cycleStartMs);
     const ev = IntersectionFSM.evaluateOffset(this.schedule, elapsedMs);
     return {
