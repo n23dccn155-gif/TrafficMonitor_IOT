@@ -1,6 +1,7 @@
 """Process the latest DroidCam frame without opening a second camera connection."""
 from __future__ import annotations
 
+from dataclasses import dataclass
 import datetime
 import logging
 import math
@@ -56,6 +57,32 @@ def is_usable_vehicle_box(bbox: list[int], frame_width: int, frame_height: int) 
     # A single vehicle covering a quarter of the whole view is not usable as
     # a traffic track, even if an off-the-shelf detector calls it a car.
     return box_width * box_height < 0.25 * frame_width * frame_height
+
+
+@dataclass
+class _WorkerState:
+    """Mutable per-run state threaded through the live worker loop helpers."""
+
+    start_ms: int
+    last_timestamp_ms: int = 0
+    last_camera_timestamp: int = 0
+    last_frame_seq: int = 0
+    last_seek_epoch: int = 0
+    last_roi_size: tuple[int, int] | None = None
+    model_reset: bool = False
+    inference_failures: int = 0
+    inference_halted: bool = False
+    segment_index: int = 0
+    was_paused: bool = False
+
+
+class _PostProcessError(Exception):
+    """Wraps post-inference failure with the stage name for operator diagnostics."""
+
+    def __init__(self, step: str, original: Exception):
+        super().__init__(str(original))
+        self.step = step
+        self.original = original
 
 
 class LiveProcessingManager:
@@ -419,52 +446,379 @@ class LiveProcessingManager:
                 if self.last_result_monotonic_ms else -1,
             }
 
+    def _read_source_frame(self, camera, is_mp4_source, state: _WorkerState, track_filter, car_scale, engine, stop_event):
+        """Read next frame from MP4 VideoStreamSource or DroidCamManager; returns None if idle."""
+        if is_mp4_source:
+            source_frame, frame_seq, video_pos_ms, seek_epoch, source_paused, source_ended = camera.get_frame_snapshot()
+            if source_frame is None or (frame_seq == state.last_frame_seq and seek_epoch == state.last_seek_epoch):
+                stop_event.wait(0.015)
+                return None
+            if seek_epoch != state.last_seek_epoch:
+                # Seek / restart: reset track state & rule engine cleanly so
+                # jumping across timestamps never triggers false violations,
+                # while keeping monotonic IDs and learned car scale intact.
+                track_filter.clear(reset_ids=False)
+                engine.reset()
+                state.model_reset = False
+                state.segment_index += 1
+                state.last_timestamp_ms = 0
+                state.last_seek_epoch = seek_epoch
+            state.last_frame_seq = frame_seq
+            timestamp_ms = max(state.last_timestamp_ms, int(video_pos_ms), 0)
+            state.last_timestamp_ms = timestamp_ms
+            return source_frame, timestamp_ms, 0, seek_epoch, source_paused, source_ended
+
+        with camera._lock:
+            camera_timestamp = camera.latest_timestamp_ms
+            source_frame = camera.latest_frame
+        if (source_frame is None or camera_timestamp == state.last_camera_timestamp
+                or int(time.time() * 1000) - camera_timestamp > 2000):
+            stop_event.wait(0.01)
+            return None
+        if state.last_camera_timestamp and camera_timestamp - state.last_camera_timestamp > 3000:
+            # A reconnect starts a fresh local-ID space and rule segment.
+            track_filter.clear(reset_ids=False)
+            car_scale.clear()
+            state.model_reset = False
+            state.segment_index += 1
+        state.last_camera_timestamp = camera_timestamp
+        with self._lock:
+            timer = self.signal_timer
+            if timer is not None:
+                timer.advance(self._run_ms())
+            paused = timer is not None and timer.paused
+        if paused != state.was_paused:
+            # A new rule segment prevents a crossing during manual control
+            # from becoming a violation when enforcement resumes. YOLO keeps tracking.
+            engine.reset()
+            state.segment_index += 1
+        state.was_paused = paused
+        # Mốc của frame là lúc camera nhận ảnh (trừ đi tuổi của frame), cùng đồng hồ
+        # monotonic với các lần đổi pha đèn; không dùng lúc YOLO xử lý xong.
+        frame_age_ms = max(0, int(time.time() * 1000) - camera_timestamp)
+        timestamp_ms = max(state.last_timestamp_ms, int(time.monotonic() * 1000) - frame_age_ms - state.start_ms, 0)
+        state.last_timestamp_ms = timestamp_ms
+        return source_frame, timestamp_ms, frame_age_ms, 0, False, False
+
+    def _run_model_inference(self, model_pair, model_backend, source_frame, roi, roi_polygons, state: _WorkerState, stop_event):
+        """Crop ROI, select adaptive imgsz, and run YOLO predict/track inside _model_lock."""
+        model, device = model_pair
+        use_direct = callable(getattr(model, "predict", None)) and (
+            model_backend in ("onnx", "pytorch") or not callable(getattr(model, "track", None))
+        )
+        rx1, ry1, rx2, ry2 = roi
+        roi_size = (rx2 - rx1, ry2 - ry1)
+        if state.last_roi_size is not None and roi_size != state.last_roi_size:
+            state.model_reset = False
+        state.last_roi_size = roi_size
+        yolo_size = yolo_input_size(roi_size[0], roi_size[1])
+        yolo_width, yolo_height = yolo_size
+        # CPU: imgsz bám kích thước ROI thực tế (640..800) để nhanh gần gấp đôi
+        # 960 mà vẫn giữ độ nét cho xe mô hình; GPU dùng 960.
+        imgsz = (
+            960 if str(device).startswith("cuda")
+            else adaptive_imgsz(yolo_width, yolo_height, max_side=MAX_CPU_IMGSZ)
+        )
+        yolo_frame = cv2.resize(source_frame[ry1:ry2, rx1:rx2], yolo_size, interpolation=cv2.INTER_AREA)
+        detect_classes = LIVE_DETECT_CLASSES if roi_polygons else list(VEHICLE_CLASSES)
+
+        infer_started = time.perf_counter()
+        with self._model_lock:
+            if stop_event.is_set():
+                return None
+            if use_direct:
+                if roi_polygons:
+                    # Đọc đủ 80 class COCO (~0 ms phụ trội) để veto tay/chai/cốc/sách/điện thoại thật.
+                    result = model.predict(
+                        yolo_frame, conf=DETECT_CONF, imgsz=imgsz,
+                        agnostic_nms=False, device=device, verbose=False,
+                    )[0]
+                else:
+                    result = model.predict(
+                        yolo_frame, classes=detect_classes, conf=DETECT_CONF,
+                        imgsz=imgsz, agnostic_nms=True, device=device, verbose=False,
+                    )[0]
+            else:
+                if not state.model_reset:
+                    for tracker in getattr(getattr(model, "predictor", None), "trackers", []):
+                        tracker.reset()
+                    state.model_reset = True
+                result = model.track(
+                    yolo_frame, persist=True, tracker=TRACKER_CONFIG, classes=detect_classes,
+                    conf=DETECT_CONF, imgsz=imgsz, agnostic_nms=True, device=device, verbose=False,
+                )[0]
+        inference_ms = round((time.perf_counter() - infer_started) * 1000)
+        return result, inference_ms, use_direct, yolo_size
+
+    @staticmethod
+    def _extract_frame_tracks(
+        result, use_direct, yolo_size, roi, roi_polygons, source_frame, timestamp_ms,
+        road_detector, car_scale, track_filter,
+    ):
+        """Filter vehicle/proxy/veto detections, run surface detector, and update TrackFilter."""
+        height, width = source_frame.shape[:2]
+        yolo_width, yolo_height = yolo_size
+        yolo_tracks = []
+        yolo_detections = []
+        rejected_box_count = 0
+        unconfirmed_count = 0
+        surface_detection_count = 0
+        step = "collect_boxes"
+        try:
+            boxes = result.boxes
+            raw_box_count = len(boxes) if boxes is not None else 0
+            without_track_id = (
+                0 if use_direct
+                else (raw_box_count if boxes is not None and boxes.id is None else 0)
+            )
+            bright_road = bool(roi_polygons) and road_detector.is_bright_road(source_frame, roi_polygons)
+            vehicle_raw, proxy_raw, non_vehicle_raw = [], [], []
+            if boxes is not None:
+                for box in boxes:
+                    yolo_box = [int(round(v)) for v in box.xyxy[0].tolist()]
+                    cls_id = int(box.cls.item())
+                    conf = float(box.conf.item())
+                    raw_id = None if (use_direct or box.id is None) else int(box.id.item())
+                    if cls_id in VEHICLE_CLASSES:
+                        vehicle_raw.append((yolo_box, cls_id, conf, raw_id))
+                    elif cls_id in TABLETOP_PROXY_CLASSES:
+                        proxy_raw.append((yolo_box, cls_id, conf, raw_id))
+                    else:
+                        non_vehicle_raw.append((yolo_box, cls_id, conf, raw_id))
+
+            # Bước A: Xe thật (car/motorcycle/bus/truck) ưu tiên cao nhất + khử trùng lặp nội bộ.
+            frame_detections = []
+            vehicle_raw.sort(key=lambda item: item[2], reverse=True)
+            for yolo_box, cls_id, conf, raw_id in vehicle_raw:
+                if not is_usable_vehicle_box(yolo_box, yolo_width, yolo_height):
+                    rejected_box_count += 1
+                    continue
+                mapped_box = box_to_frame(yolo_box, yolo_size, roi)
+                if not box_in_roi(mapped_box, roi_polygons):
+                    rejected_box_count += 1
+                    continue
+                if any(bbox_iou(mapped_box, d["bbox_xyxy"]) >= 0.50 for d in frame_detections):
+                    continue
+                if conf >= 0.35:
+                    car_scale.observe(mapped_box, width, height)
+                x1, y1, x2, y2 = mapped_box
+                frame_detections.append({
+                    "raw_id": raw_id,
+                    "vehicle_type": result.names[cls_id],
+                    "class_confidence": conf,
+                    "bbox_xyxy": mapped_box,
+                    "point": [(x1 + x2) // 2, y2],
+                })
+
+            # Bước B: Proxy (cell phone/mouse/remote/suitcase) siết kích thước + cấu trúc lõi xe;
+            # nếu là điện thoại/chuột/remote thật (bị từ chối) -> đẩy vào veto_boxes.
+            veto_boxes: list[list[int]] = []
+            accepted_vehicles = list(frame_detections)
+            proxy_raw.sort(key=lambda item: item[2], reverse=True)
+            for yolo_box, cls_id, conf, raw_id in proxy_raw:
+                mapped_box = box_to_frame(yolo_box, yolo_size, roi)
+                if not roi_polygons or not box_in_roi(mapped_box, roi_polygons):
+                    rejected_box_count += 1
+                    continue
+                usable = is_usable_tabletop_proxy_box(yolo_box, yolo_width, yolo_height, conf)
+                if usable and bright_road:
+                    usable = is_car_like_crop(source_frame, mapped_box) and car_scale.matches(mapped_box, width, height)
+                overlaps_veh = next(
+                    (d for d in accepted_vehicles if bbox_iou(mapped_box, d["bbox_xyxy"]) >= 0.35),
+                    None,
+                )
+                if usable:
+                    if overlaps_veh is not None:
+                        overlaps_veh["class_confidence"] = max(overlaps_veh["class_confidence"], conf)
+                        continue
+                    if any(bbox_iou(mapped_box, d["bbox_xyxy"]) >= 0.45 for d in frame_detections):
+                        continue
+                    x1, y1, x2, y2 = mapped_box
+                    frame_detections.append({
+                        "raw_id": raw_id,
+                        "vehicle_type": "car",
+                        "class_confidence": conf,
+                        "bbox_xyxy": mapped_box,
+                        "point": [(x1 + x2) // 2, y2],
+                    })
+                else:
+                    rejected_box_count += 1
+                    if conf >= 0.22 and not any(bbox_iou(mapped_box, d["bbox_xyxy"]) >= 0.30 for d in accepted_vehicles):
+                        veto_boxes.append(mapped_box)
+
+            # Bước C: Negative Class Veto cho 72 lớp phi-phương-tiện (tay/người, chai, cốc, sách, kéo...).
+            for yolo_box, cls_id, conf, _ in non_vehicle_raw:
+                mapped_box = box_to_frame(yolo_box, yolo_size, roi)
+                if not is_non_vehicle_veto_box(cls_id, conf, mapped_box, width, height):
+                    continue
+                if any(bbox_iou(mapped_box, d["bbox_xyxy"]) >= 0.30 for d in accepted_vehicles):
+                    continue
+                veto_boxes.append(mapped_box)
+            veto_box_count = len(veto_boxes)
+
+            step = "surface_detection"
+            if roi_polygons:
+                surface_boxes = road_detector.detect(
+                    source_frame,
+                    roi_polygons,
+                    exclude_boxes=[d["bbox_xyxy"] for d in frame_detections] + veto_boxes,
+                    reference_scale=car_scale.reference(),
+                )
+                surface_detection_count = len(surface_boxes)
+                for sbox in surface_boxes:
+                    frame_detections.append({
+                        "raw_id": None,
+                        "vehicle_type": "car",
+                        "class_confidence": LIVE_NEW_TRACK_CONF,
+                        "bbox_xyxy": sbox,
+                        "point": [(sbox[0] + sbox[2]) // 2, sbox[3]],
+                        "detector": "surface",
+                    })
+
+            # Một lần cho cả frame: gán/ghép ID trực tiếp từ Frame 1 khi use_direct=True.
+            step = "track_update"
+            states = track_filter.update_frame(
+                frame_detections, timestamp_ms, frame=source_frame, direct_tracking=use_direct,
+            )
+            step = "build_tracks"
+            for detection, track_state in zip(frame_detections, states):
+                displayed = {
+                    "vehicle_type": detection["vehicle_type"],
+                    "class_confidence": detection["class_confidence"],
+                    "bbox_xyxy": detection["bbox_xyxy"],
+                }
+                if track_state["track_id"] is None:
+                    yolo_detections.append(displayed)
+                    continue
+                if not track_state["confirmed"]:
+                    unconfirmed_count += 1
+                    if not use_direct:
+                        yolo_detections.append(displayed)
+                        continue
+                    if detection.get("detector") == "surface":
+                        continue
+                yolo_tracks.append({
+                    "track_id": track_state["track_id"],
+                    "track_source": "yolo",
+                    "vehicle_type": track_state["vehicle_type"],
+                    "class_confidence": detection["class_confidence"],
+                    "bbox_xyxy": detection["bbox_xyxy"],
+                    "ground_point_xy": track_state["ground_point_xy"],
+                    "trajectory_xy": track_state["trajectory_xy"],
+                    "velocity_px_per_ms": track_state.get("velocity_px_per_ms", [0.0, 0.0]),
+                    "confirmed": bool(track_state["confirmed"]),
+                    "track_quality": "confirmed" if track_state["confirmed"] else "tentative",
+                    "observation_kind": "detection",
+                })
+        except Exception as exc:
+            raise _PostProcessError(step, exc) from exc
+
+        counts = {
+            "raw_boxes": raw_box_count,
+            "without_track_id": without_track_id,
+            "rejected_boxes": rejected_box_count,
+            "veto_boxes": veto_box_count,
+            "unconfirmed_tracks": unconfirmed_count,
+            "surface_detections": surface_detection_count,
+        }
+        return yolo_tracks, yolo_detections, counts
+
+    def _update_inference_health(
+        self, state: _WorkerState, inference_attempted: bool,
+        inference_error, post_error_step, model_pair,
+    ) -> bool:
+        """Track consecutive inference errors, clear recovered warnings, and return frame_failed."""
+        if inference_error is not None:
+            state.inference_failures += 1
+            if state.inference_failures >= INFERENCE_MAX_CONSECUTIVE_FAILURES:
+                state.inference_halted = True
+                warning = (
+                    f"Nhận diện lỗi liên tiếp {state.inference_failures} lần. "
+                    "Hãy khởi động lại nhận diện để thử lại."
+                )
+            else:
+                warning = (
+                    f"Lỗi suy luận tạm thời ({state.inference_failures}/"
+                    f"{INFERENCE_MAX_CONSECUTIVE_FAILURES}): {inference_error}"
+                )
+            with self._prepare_lock:
+                if isinstance(self._model, tuple):
+                    self._model_error = warning
+        elif inference_attempted and post_error_step is None:
+            # Một lần suy luận hợp lệ (kể cả 0 xe) là phục hồi: tự hết cảnh báo.
+            state.inference_failures = 0
+            with self._prepare_lock:
+                if isinstance(self._model, tuple) and self._model_error:
+                    self._model_error = ""
+        # Khung lỗi không được chấm luật hay vẽ box cũ: chỉ box của khung này mới dùng được.
+        return bool(
+            inference_error is not None
+            or post_error_step is not None
+            or (model_pair is not None and not inference_attempted)
+        )
+
+    def _record_and_enqueue_violations(
+        self, run_id, events, tracks, timestamp_ms, processing_size,
+        scene, source_frame, run_record, is_mp4_source,
+    ) -> None:
+        """Map violation boxes to current frame, deduplicate MP4 replays, and queue evidence saves."""
+        current_boxes = {track["track_id"]: track["bbox_xyxy"] for track in tracks}
+        detected_at = timezone.now()
+        known_ids = {item["event_id"] for item in self.live_violations}
+        new_live_items = []
+        events_to_persist = []
+        for event in events:
+            if event.track_id in current_boxes:
+                # Evidence is taken from this frame, so its box and time
+                # must refer to this frame rather than the first warning.
+                event.bbox_xyxy = scale_bbox(
+                    current_boxes[event.track_id], processing_size, scene.reference_size,
+                )
+                event.event_timestamp_ms = timestamp_ms
+            if event.event_id not in known_ids:
+                known_ids.add(event.event_id)
+                new_live_items.append({
+                    "event_id": event.event_id,
+                    "segment_id": event.segment_id,
+                    "rule_type": event.rule_type,
+                    "track_id": event.track_id,
+                    "vehicle_type": event.vehicle_type,
+                    "event_timestamp_ms": event.event_timestamp_ms,
+                    "detected_at": detected_at.isoformat(),
+                    "reason": event.reason,
+                    "review_status": "pending",
+                })
+            if is_mp4_source and self._is_duplicate_mp4_event(event, self._mp4_saved_fingerprints):
+                continue
+            if is_mp4_source:
+                self._mp4_saved_fingerprints.append(
+                    (event.rule_type, int(event.event_timestamp_ms), list(event.bbox_xyxy))
+                )
+            events_to_persist.append(event)
+        if new_live_items:
+            with self._lock:
+                if self.run_id == run_id:
+                    self.live_violations.extend(new_live_items)
+        if not events_to_persist:
+            return
+        ev_queue = self._evidence_queue
+        if ev_queue is not None:
+            ev_frame = source_frame.copy()
+            for event in events_to_persist:
+                ev_queue.put((event, ev_frame, run_record, scene.reference_size, detected_at))
+        else:
+            for event in events_to_persist:
+                if self._save_event(
+                    event, source_frame, run_record, scene.reference_size, detected_at=detected_at
+                ):
+                    with self._lock:
+                        self.event_count += 1
+
     def _worker(self, run_id, scene_record, camera, timeline, stop_event):
         close_old_connections()
         try:
             scene = SceneConfig.from_dict(scene_record.to_dict())
-            engine = RuleEngine(
-                scene,
-                timeline,
-                rule_run_id=run_id,
-                wrong_way_min_frames=2,
-                wrong_way_min_displacement_px=16.0,
-                wrong_way_angle_threshold_deg=115.0,
-                wrong_way_max_gap_ms=2000,
-                wrong_way_forward_jitter_px=4.0,
-                wrong_way_max_history_points=60,
-                wrong_way_center_fallback=False,
-                wrong_way_region_hysteresis_px=2.0,
-                wrong_way_min_center_displacement_px=14.0,
-                wrong_way_max_stationary_iou=0.82,
-                wrong_way_max_step_px=260.0,
-                wrong_way_instant_displacement_px=18.0,
-                wrong_way_instant_angle_threshold_deg=125.0,
-                wrong_way_preserve_transition_anchor=True,
-                wrong_way_use_bbox_center=False,
-                wrong_way_accept_visual_tracked=True,
-                lane_min_frames=2,
-                lane_buffer_distance_px=5.0,
-                lane_max_gap_ms=2000,
-                lane_center_fallback=False,
-                lane_min_center_displacement_px=12.0,
-                lane_max_stationary_iou=0.84,
-                lane_max_step_px=260.0,
-                lane_use_bbox_center=False,
-                lane_instant_crossing_buffer_px=5.0,
-                lane_accept_visual_tracked=True,
-                red_light_max_gap_ms=2200,
-                red_light_min_penetration_px=8.0,
-                red_light_allow_opposite_lane_entry=True,
-                red_light_stop_line_margin_px=18.0,
-                red_light_min_center_displacement_px=14.0,
-                red_light_max_stationary_iou=0.82,
-                red_light_max_step_px=260.0,
-                red_light_require_same_road_destination=True,
-                red_light_accept_visual_tracked=True,
-                max_frame_gap=2,
-                rearm_cooldown_ms=3000,
-            )
+            engine = RuleEngine.for_live(scene, timeline, rule_run_id=run_id)
             run_record = RuleRunRecord.objects.create(rule_run_id=run_id, scene_config=scene_record)
             track_filter = TrackFilter(
                 min_frames=2, smooth_points=1, smooth_alpha=LIVE_SMOOTH_ALPHA,
@@ -473,89 +827,30 @@ class LiveProcessingManager:
             road_detector = TabletopRoadDetector()
             car_scale = ReferenceCarScale()
             roi_cache = {}  # kích thước frame -> (polygons, rect); camera có thể đổi độ phân giải khi nối lại
-            last_roi_size = None
-            start_ms = self._start_monotonic_ms
-            last_timestamp_ms = 0
-            last_camera_timestamp = 0
-            last_frame_seq = 0
-            last_seek_epoch = 0
+            state = _WorkerState(start_ms=self._start_monotonic_ms)
             frame_index = 0
-            model_reset = False
-            inference_failures = 0
-            inference_halted = False
-            segment_index = 0
-            was_paused = False
             is_mp4_source = hasattr(camera, "get_frame_snapshot")
+
             while not stop_event.is_set():
-                source_paused = False
-                source_ended = False
-                seek_epoch = 0
-                if is_mp4_source:
-                    source_frame, frame_seq, video_pos_ms, seek_epoch, source_paused, source_ended = camera.get_frame_snapshot()
-                    if source_frame is None or (frame_seq == last_frame_seq and seek_epoch == last_seek_epoch):
-                        stop_event.wait(0.015)
-                        continue
-                    if seek_epoch != last_seek_epoch:
-                        # Seek / restart: reset track state & rule engine cleanly so
-                        # jumping across timestamps never triggers false violations,
-                        # while keeping monotonic IDs and learned car scale intact.
-                        track_filter.clear(reset_ids=False)
-                        engine.reset()
-                        model_reset = False
-                        segment_index += 1
-                        last_timestamp_ms = 0
-                        last_seek_epoch = seek_epoch
-                    last_frame_seq = frame_seq
-                    frame_age_ms = 0
-                    timestamp_ms = max(last_timestamp_ms, int(video_pos_ms), 0)
-                    last_timestamp_ms = timestamp_ms
-                else:
-                    with camera._lock:
-                        camera_timestamp = camera.latest_timestamp_ms
-                        source_frame = camera.latest_frame
-                    if (source_frame is None or camera_timestamp == last_camera_timestamp
-                            or int(time.time() * 1000) - camera_timestamp > 2000):
-                        stop_event.wait(0.01)
-                        continue
-                    if last_camera_timestamp and camera_timestamp - last_camera_timestamp > 3000:
-                        # A reconnect starts a fresh local-ID space and rule segment.
-                        track_filter.clear(reset_ids=False)
-                        car_scale.clear()
-                        model_reset = False
-                        segment_index += 1
-                    last_camera_timestamp = camera_timestamp
-                    with self._lock:
-                        timer = self.signal_timer
-                        if timer is not None:
-                            timer.advance(self._run_ms())
-                        paused = timer is not None and timer.paused
-                    if paused != was_paused:
-                        # A new rule segment prevents a crossing during manual control
-                        # from becoming a violation when enforcement resumes. YOLO keeps tracking.
-                        engine.reset()
-                        segment_index += 1
-                    was_paused = paused
-                    # Mốc của frame là lúc camera nhận ảnh (trừ đi tuổi của frame), cùng đồng hồ
-                    # monotonic với các lần đổi pha đèn; không dùng lúc YOLO xử lý xong.
-                    frame_age_ms = max(0, int(time.time() * 1000) - camera_timestamp)
-                    timestamp_ms = max(last_timestamp_ms, int(time.monotonic() * 1000) - frame_age_ms - start_ms, 0)
-                    last_timestamp_ms = timestamp_ms
+                frame_sample = self._read_source_frame(
+                    camera, is_mp4_source, state, track_filter, car_scale, engine, stop_event,
+                )
+                if frame_sample is None:
+                    continue
+                source_frame, timestamp_ms, frame_age_ms, seek_epoch, source_paused, source_ended = frame_sample
                 track_filter.next_frame()
                 source_h, source_w = source_frame.shape[:2]
                 processing_size = [source_w, source_h]
-                width, height = processing_size
-                if (width, height) not in roi_cache:
+                if (source_w, source_h) not in roi_cache:
                     polygons = scene_polygons(scene, processing_size)
-                    roi_cache[(width, height)] = (polygons, roi_rect(polygons, processing_size))
-                roi_polygons, roi = roi_cache[(width, height)]
-                yolo_tracks = []
-                yolo_detections = []
-                raw_box_count = 0
-                without_track_id = 0
-                rejected_box_count = 0
-                unconfirmed_count = 0
-                surface_detection_count = 0
-                veto_box_count = 0
+                    roi_cache[(source_w, source_h)] = (polygons, roi_rect(polygons, processing_size))
+                roi_polygons, roi = roi_cache[(source_w, source_h)]
+
+                yolo_tracks, yolo_detections = [], []
+                counts = {
+                    "raw_boxes": 0, "without_track_id": 0, "rejected_boxes": 0,
+                    "veto_boxes": 0, "unconfirmed_tracks": 0, "surface_detections": 0,
+                }
                 inference_ms = 0
                 model_backend = ""
                 if self._model_ready.is_set():
@@ -564,257 +859,41 @@ class LiveProcessingManager:
                         model_backend = self._model_backend
                 else:
                     model_pair = None
+
                 inference_attempted = False
                 inference_error = None
                 post_error_step = None
-                if model_pair is not None and not inference_halted:
+                if model_pair is not None and not state.inference_halted:
                     inference_attempted = True
-                    model, device = model_pair
-                    use_direct = callable(getattr(model, "predict", None)) and (
-                        model_backend in ("onnx", "pytorch") or not callable(getattr(model, "track", None))
-                    )
-                    rx1, ry1, rx2, ry2 = roi
-                    roi_size = (rx2 - rx1, ry2 - ry1)
-                    if last_roi_size is not None and roi_size != last_roi_size:
-                        model_reset = False
-                    last_roi_size = roi_size
-                    yolo_size = yolo_input_size(roi_size[0], roi_size[1])
-                    yolo_width, yolo_height = yolo_size
-                    # CPU: imgsz bám kích thước ROI thực tế (640..800) để nhanh gần gấp đôi
-                    # 960 mà vẫn giữ độ nét cho xe mô hình; GPU dùng 960.
-                    imgsz = (
-                        960 if str(device).startswith("cuda")
-                        else adaptive_imgsz(yolo_width, yolo_height, max_side=MAX_CPU_IMGSZ)
-                    )
-                    yolo_frame = cv2.resize(source_frame[ry1:ry2, rx1:rx2], yolo_size, interpolation=cv2.INTER_AREA)
-                    detect_classes = LIVE_DETECT_CLASSES if roi_polygons else list(VEHICLE_CLASSES)
-                    step = "inference"
                     try:
-                        infer_started = time.perf_counter()
-                        with self._model_lock:
-                            if stop_event.is_set():
-                                break
-                            if use_direct:
-                                if roi_polygons:
-                                    # Đọc đủ 80 class COCO (~0 ms phụ trội) để veto tay/chai/cốc/sách/điện thoại thật.
-                                    result = model.predict(
-                                        yolo_frame, conf=DETECT_CONF, imgsz=imgsz,
-                                        agnostic_nms=False, device=device, verbose=False,
-                                    )[0]
-                                else:
-                                    result = model.predict(
-                                        yolo_frame, classes=detect_classes, conf=DETECT_CONF,
-                                        imgsz=imgsz, agnostic_nms=True, device=device, verbose=False,
-                                    )[0]
-                            else:
-                                if not model_reset:
-                                    for tracker in getattr(getattr(model, "predictor", None), "trackers", []):
-                                        tracker.reset()
-                                    model_reset = True
-                                result = model.track(
-                                    yolo_frame, persist=True, tracker=TRACKER_CONFIG, classes=detect_classes,
-                                    conf=DETECT_CONF, imgsz=imgsz, agnostic_nms=True, device=device, verbose=False,
-                                )[0]
-                        inference_ms = round((time.perf_counter() - infer_started) * 1000)
-                        step = "collect_boxes"
-                        boxes = result.boxes
-                        raw_box_count = len(boxes) if boxes is not None else 0
-                        without_track_id = (
-                            0 if use_direct
-                            else (raw_box_count if boxes is not None and boxes.id is None else 0)
+                        infer_out = self._run_model_inference(
+                            model_pair, model_backend, source_frame, roi, roi_polygons, state, stop_event,
                         )
-                        bright_road = bool(roi_polygons) and road_detector.is_bright_road(source_frame, roi_polygons)
-                        vehicle_raw = []
-                        proxy_raw = []
-                        non_vehicle_raw = []
-                        if boxes is not None:
-                            for box in boxes:
-                                yolo_box = [int(round(v)) for v in box.xyxy[0].tolist()]
-                                cls_id = int(box.cls.item())
-                                conf = float(box.conf.item())
-                                raw_id = None if (use_direct or box.id is None) else int(box.id.item())
-                                if cls_id in VEHICLE_CLASSES:
-                                    vehicle_raw.append((yolo_box, cls_id, conf, raw_id))
-                                elif cls_id in TABLETOP_PROXY_CLASSES:
-                                    proxy_raw.append((yolo_box, cls_id, conf, raw_id))
-                                else:
-                                    non_vehicle_raw.append((yolo_box, cls_id, conf, raw_id))
-
-                        # Bước A: Xe thật (car/motorcycle/bus/truck) ưu tiên cao nhất + khử trùng lặp nội bộ.
-                        frame_detections = []
-                        vehicle_raw.sort(key=lambda item: item[2], reverse=True)
-                        for yolo_box, cls_id, conf, raw_id in vehicle_raw:
-                            if not is_usable_vehicle_box(yolo_box, yolo_width, yolo_height):
-                                rejected_box_count += 1
-                                continue
-                            mapped_box = box_to_frame(yolo_box, yolo_size, roi)
-                            if not box_in_roi(mapped_box, roi_polygons):
-                                rejected_box_count += 1
-                                continue
-                            if any(bbox_iou(mapped_box, d["bbox_xyxy"]) >= 0.50 for d in frame_detections):
-                                continue
-                            if conf >= 0.35:
-                                car_scale.observe(mapped_box, width, height)
-                            x1, y1, x2, y2 = mapped_box
-                            frame_detections.append({
-                                "raw_id": raw_id,
-                                "vehicle_type": result.names[cls_id],
-                                "class_confidence": conf,
-                                "bbox_xyxy": mapped_box,
-                                "point": [(x1 + x2) // 2, y2],
-                            })
-
-                        # Bước B: Proxy (cell phone/mouse/remote/suitcase) siết kích thước + cấu trúc lõi xe;
-                        # nếu là điện thoại/chuột/remote thật (bị từ chối) -> đẩy vào veto_boxes.
-                        veto_boxes: list[list[int]] = []
-                        accepted_vehicles = list(frame_detections)
-                        proxy_raw.sort(key=lambda item: item[2], reverse=True)
-                        for yolo_box, cls_id, conf, raw_id in proxy_raw:
-                            mapped_box = box_to_frame(yolo_box, yolo_size, roi)
-                            if not roi_polygons or not box_in_roi(mapped_box, roi_polygons):
-                                rejected_box_count += 1
-                                continue
-                            usable = is_usable_tabletop_proxy_box(yolo_box, yolo_width, yolo_height, conf)
-                            if usable and bright_road:
-                                usable = is_car_like_crop(source_frame, mapped_box) and car_scale.matches(mapped_box, width, height)
-                            overlaps_veh = next(
-                                (d for d in accepted_vehicles if bbox_iou(mapped_box, d["bbox_xyxy"]) >= 0.35),
-                                None,
-                            )
-                            if usable:
-                                if overlaps_veh is not None:
-                                    # Đã có box xe thật tại cùng vị trí: nâng conf nếu proxy mạnh hơn để không rớt track mới.
-                                    overlaps_veh["class_confidence"] = max(overlaps_veh["class_confidence"], conf)
-                                    continue
-                                if any(bbox_iou(mapped_box, d["bbox_xyxy"]) >= 0.45 for d in frame_detections):
-                                    continue
-                                x1, y1, x2, y2 = mapped_box
-                                frame_detections.append({
-                                    "raw_id": raw_id,
-                                    "vehicle_type": "car",
-                                    "class_confidence": conf,
-                                    "bbox_xyxy": mapped_box,
-                                    "point": [(x1 + x2) // 2, y2],
-                                })
-                            else:
-                                rejected_box_count += 1
-                                if conf >= 0.22 and not any(bbox_iou(mapped_box, d["bbox_xyxy"]) >= 0.30 for d in accepted_vehicles):
-                                    veto_boxes.append(mapped_box)
-
-                        # Bước C: Negative Class Veto cho 72 lớp phi-phương-tiện (tay/người, chai, cốc, sách, kéo...).
-                        for yolo_box, cls_id, conf, _ in non_vehicle_raw:
-                            mapped_box = box_to_frame(yolo_box, yolo_size, roi)
-                            if not is_non_vehicle_veto_box(cls_id, conf, mapped_box, width, height):
-                                continue
-                            if any(bbox_iou(mapped_box, d["bbox_xyxy"]) >= 0.30 for d in accepted_vehicles):
-                                continue
-                            veto_boxes.append(mapped_box)
-                        veto_box_count = len(veto_boxes)
-
-                        step = "surface_detection"
-                        if roi_polygons:
-                            surface_boxes = road_detector.detect(
-                                source_frame,
-                                roi_polygons,
-                                exclude_boxes=[d["bbox_xyxy"] for d in frame_detections] + veto_boxes,
-                                reference_scale=car_scale.reference(),
-                            )
-                            surface_detection_count = len(surface_boxes)
-                            for sbox in surface_boxes:
-                                frame_detections.append({
-                                    "raw_id": None,
-                                    "vehicle_type": "car",
-                                    "class_confidence": LIVE_NEW_TRACK_CONF,
-                                    "bbox_xyxy": sbox,
-                                    "point": [(sbox[0] + sbox[2]) // 2, sbox[3]],
-                                    "detector": "surface",
-                                })
-                        # Một lần cho cả frame: gán/ghép ID trực tiếp từ Frame 1 khi use_direct=True.
-                        step = "track_update"
-                        states = track_filter.update_frame(
-                            frame_detections, timestamp_ms, frame=source_frame, direct_tracking=use_direct,
+                        if infer_out is None:
+                            break
+                        result, inference_ms, use_direct, yolo_size = infer_out
+                        yolo_tracks, yolo_detections, counts = self._extract_frame_tracks(
+                            result, use_direct, yolo_size, roi, roi_polygons, source_frame,
+                            timestamp_ms, road_detector, car_scale, track_filter,
                         )
-                        step = "build_tracks"
-                        for detection, state in zip(frame_detections, states):
-                            displayed = {
-                                "vehicle_type": detection["vehicle_type"],
-                                "class_confidence": detection["class_confidence"],
-                                "bbox_xyxy": detection["bbox_xyxy"],
-                            }
-                            if state["track_id"] is None:
-                                # Box điểm thấp rớt ID và không nối được vào track nào: chỉ vẽ khung.
-                                yolo_detections.append(displayed)
-                                continue
-                            if not state["confirmed"]:
-                                unconfirmed_count += 1
-                                if not use_direct:
-                                    yolo_detections.append(displayed)
-                                    continue
-                                if detection.get("detector") == "surface":
-                                    # Box bổ trợ mặt đường phải ổn định >= 2 frame mới hiển thị để tránh tay người quơ qua sa bàn.
-                                    continue
-                            yolo_tracks.append({
-                                "track_id": state["track_id"],  # ổn định ngay từ Frame 1
-                                "track_source": "yolo",
-                                "vehicle_type": state["vehicle_type"],
-                                "class_confidence": detection["class_confidence"],
-                                "bbox_xyxy": detection["bbox_xyxy"],
-                                "ground_point_xy": state["ground_point_xy"],
-                                "trajectory_xy": state["trajectory_xy"],
-                                "velocity_px_per_ms": state.get("velocity_px_per_ms", [0.0, 0.0]),
-                                "confirmed": bool(state["confirmed"]),
-                                "track_quality": "confirmed" if state["confirmed"] else "tentative",
-                                "observation_kind": "detection",
-                            })
+                    except _PostProcessError as exc:
+                        post_error_step = exc.step
+                        logger.exception("YOLO live post-processing failed at step %s", exc.step)
+                        with self._prepare_lock:
+                            self._model_error = f"Lỗi xử lý sau suy luận tại bước {exc.step}: {exc.original}"
                     except Exception as exc:
-                        if step == "inference":
-                            # Lỗi suy luận thoáng qua: giữ model để thử lại ở khung mới.
-                            inference_error = exc
-                            logger.warning("YOLO live inference failed: %s", exc)
-                        else:
-                            post_error_step = step
-                            logger.exception("YOLO live post-processing failed at step %s", step)
-                            with self._prepare_lock:
-                                self._model_error = f"Lỗi xử lý sau suy luận tại bước {step}: {exc}"
-                if inference_error is not None:
-                    inference_failures += 1
-                    if inference_failures >= INFERENCE_MAX_CONSECUTIVE_FAILURES:
-                        inference_halted = True
-                        warning = (
-                            f"Nhận diện lỗi liên tiếp {inference_failures} lần. "
-                            "Hãy khởi động lại nhận diện để thử lại."
-                        )
-                    else:
-                        warning = (
-                            f"Lỗi suy luận tạm thời ({inference_failures}/"
-                            f"{INFERENCE_MAX_CONSECUTIVE_FAILURES}): {inference_error}"
-                        )
-                    with self._prepare_lock:
-                        if isinstance(self._model, tuple):
-                            self._model_error = warning
-                elif inference_attempted and post_error_step is None:
-                    # Một lần suy luận hợp lệ (kể cả 0 xe) là phục hồi: tự hết cảnh báo,
-                    # kể cả cảnh báo còn sót từ phiên trước.
-                    inference_failures = 0
-                    with self._prepare_lock:
-                        if isinstance(self._model, tuple) and self._model_error:
-                            self._model_error = ""
-                # Khung lỗi không được chấm luật hay vẽ box cũ: chỉ box của khung này mới dùng được.
-                frame_failed = bool(
-                    inference_error is not None
-                    or post_error_step is not None
-                    or (model_pair is not None and not inference_attempted)
+                        # Lỗi suy luận thoáng qua: giữ model để thử lại ở khung mới.
+                        inference_error = exc
+                        logger.warning("YOLO live inference failed: %s", exc)
+
+                frame_failed = self._update_inference_health(
+                    state, inference_attempted, inference_error, post_error_step, model_pair,
                 )
                 if frame_failed:
-                    yolo_tracks = []
-                    yolo_detections = []
+                    yolo_tracks, yolo_detections = [], []
                     inference_ms = 0
-                    raw_box_count = 0
-                    without_track_id = 0
-                    rejected_box_count = 0
-                    veto_box_count = 0
-                    unconfirmed_count = 0
-                    surface_detection_count = 0
+                    counts = {k: 0 for k in counts}
+
                 tracks = [] if frame_failed else yolo_tracks + track_filter.coasted_tracks(
                     timestamp_ms,
                     frame_size=processing_size,
@@ -824,8 +903,8 @@ class LiveProcessingManager:
                 )
                 frame_data = {
                     "camera_id": "CAM_01", "frame_index": frame_index,
-                    "segment_id": f"seg{segment_index}",
-                    "video_timestamp_ms": timestamp_ms, "processing_size": [width, height],
+                    "segment_id": f"seg{state.segment_index}",
+                    "video_timestamp_ms": timestamp_ms, "processing_size": processing_size,
                     "inference_ms": 0 if (source_paused or source_ended) else inference_ms,
                     "frame_age_ms": 0 if (source_paused or source_ended) else frame_age_ms,
                     "paused": bool(source_paused),
@@ -835,12 +914,7 @@ class LiveProcessingManager:
                     "tracks": tracks,
                     "yolo_detections": yolo_detections,
                     "detection_stats": {
-                        "raw_boxes": raw_box_count,
-                        "without_track_id": without_track_id,
-                        "rejected_boxes": rejected_box_count,
-                        "veto_boxes": veto_box_count,
-                        "unconfirmed_tracks": unconfirmed_count,
-                        "surface_detections": surface_detection_count,
+                        **counts,
                         "motion_tracks": 0,
                         "yolo_tracks": len(yolo_tracks),
                         "yolo_detections": len(yolo_detections),
@@ -853,10 +927,7 @@ class LiveProcessingManager:
                     self.last_result_monotonic_ms = int(time.monotonic() * 1000)
                     self.status = "RUNNING"
                     if self.signal_timer is not None:
-                        # Ghi mọi lần đổi pha tới thời điểm này trước khi xét luật.
                         self.signal_timer.advance(self._run_ms())
-                        # Check again after inference: the operator may have switched
-                        # to flashing yellow while YOLO was processing this frame.
                         enforcement_paused = (
                             self.signal_timer.paused
                             or timeline.get_phase_at(timestamp_ms) == "ALL_YELLOW"
@@ -864,57 +935,11 @@ class LiveProcessingManager:
                     else:
                         enforcement_paused = False
                     events = [] if (enforcement_paused or frame_failed) else engine.process_frame(TrackFrame.from_dict(frame_data))
-                current_boxes = {track["track_id"]: track["bbox_xyxy"] for track in tracks}
                 if events:
-                    detected_at = timezone.now()
-                    known_ids = {item["event_id"] for item in self.live_violations}
-                    new_live_items = []
-                    events_to_persist = []
-                    for event in events:
-                        if event.track_id in current_boxes:
-                            # Evidence is taken from this frame, so its box and time
-                            # must refer to this frame rather than the first warning.
-                            event.bbox_xyxy = scale_bbox(
-                                current_boxes[event.track_id], [width, height], scene.reference_size,
-                            )
-                            event.event_timestamp_ms = timestamp_ms
-                        if event.event_id not in known_ids:
-                            known_ids.add(event.event_id)
-                            new_live_items.append({
-                                "event_id": event.event_id,
-                                "segment_id": event.segment_id,
-                                "rule_type": event.rule_type,
-                                "track_id": event.track_id,
-                                "vehicle_type": event.vehicle_type,
-                                "event_timestamp_ms": event.event_timestamp_ms,
-                                "detected_at": detected_at.isoformat(),
-                                "reason": event.reason,
-                                "review_status": "pending",
-                            })
-                        if is_mp4_source and self._is_duplicate_mp4_event(event, self._mp4_saved_fingerprints):
-                            continue
-                        if is_mp4_source:
-                            self._mp4_saved_fingerprints.append(
-                                (event.rule_type, int(event.event_timestamp_ms), list(event.bbox_xyxy))
-                            )
-                        events_to_persist.append(event)
-                    if new_live_items:
-                        with self._lock:
-                            if self.run_id == run_id:
-                                self.live_violations.extend(new_live_items)
-                    if events_to_persist:
-                        ev_queue = self._evidence_queue
-                        if ev_queue is not None:
-                            ev_frame = source_frame.copy()
-                            for event in events_to_persist:
-                                ev_queue.put((event, ev_frame, run_record, scene.reference_size, detected_at))
-                        else:
-                            for event in events_to_persist:
-                                if self._save_event(
-                                    event, source_frame, run_record, scene.reference_size, detected_at=detected_at
-                                ):
-                                    with self._lock:
-                                        self.event_count += 1
+                    self._record_and_enqueue_violations(
+                        run_id, events, tracks, timestamp_ms, processing_size,
+                        scene, source_frame, run_record, is_mp4_source,
+                    )
                 frame_index += 1
         except Exception as exc:
             with self._lock:

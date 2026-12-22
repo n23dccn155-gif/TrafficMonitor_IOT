@@ -212,9 +212,7 @@ async function main() {
   assert.equal(dismissedBox.lineWidth, 2);
   assert.equal(labels.at(-1).text, "ID:15");
 
-  // 6. Motion track is skipped from violation logic
-  player.setLiveMode(false);
-  player.currentRunId = "test_run";
+  // 6. Motion track is skipped from violation logic and live rendering
   eventsManager.events = [
     {
       event_id: "ev3",
@@ -225,10 +223,15 @@ async function main() {
     },
   ];
   player.violationEvents = eventsManager.events;
+  assert.deepEqual(
+    player._violationsFor({ track_id: 99, track_source: "motion" }, 1200),
+    [],
+    "Motion track must never match violation events"
+  );
   boxes.length = 0;
-  labels.length = 0;
-  player.trackFrames.set(1200, {
+  player.setLiveFrame({
     processing_size: [320, 240],
+    video_timestamp_ms: 1200,
     tracks: [{
       track_id: 99,
       track_source: "motion",
@@ -237,10 +240,7 @@ async function main() {
       bbox_xyxy: [32, 24, 64, 48],
     }],
   });
-  player.video.currentTime = 1.2;
-  player._renderOverlay();
-  const motionBox = boxes.at(-1);
-  assert.equal(motionBox.color, "#a855f7", "Motion candidate keeps purple color (#a855f7)");
+  assert.equal(boxes.length, 0, "Motion candidate must not render in live mode");
 
   // 7. Multiple violations on the same track (even sharing timestamp) render together
   player.setLiveMode(true);

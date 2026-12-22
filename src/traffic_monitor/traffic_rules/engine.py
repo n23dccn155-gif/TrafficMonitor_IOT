@@ -118,6 +118,57 @@ class RuleEngine:
         self._manual_control = False
         self._frame_counter = 0
 
+    @classmethod
+    def for_live(
+        cls,
+        scene: SceneConfig,
+        timeline: Optional[SignalTimeline] = None,
+        rule_run_id: str = "run_default",
+    ) -> "RuleEngine":
+        """Build a RuleEngine tuned for real-time DroidCam / MP4-as-Live streams."""
+        return cls(
+            scene,
+            timeline,
+            rule_run_id=rule_run_id,
+            wrong_way_min_frames=2,
+            wrong_way_min_displacement_px=16.0,
+            wrong_way_angle_threshold_deg=115.0,
+            wrong_way_max_gap_ms=2000,
+            wrong_way_forward_jitter_px=4.0,
+            wrong_way_max_history_points=60,
+            wrong_way_center_fallback=False,
+            wrong_way_region_hysteresis_px=2.0,
+            wrong_way_min_center_displacement_px=14.0,
+            wrong_way_max_stationary_iou=0.82,
+            wrong_way_max_step_px=260.0,
+            wrong_way_instant_displacement_px=18.0,
+            wrong_way_instant_angle_threshold_deg=125.0,
+            wrong_way_preserve_transition_anchor=True,
+            wrong_way_use_bbox_center=False,
+            wrong_way_accept_visual_tracked=True,
+            lane_min_frames=2,
+            lane_buffer_distance_px=5.0,
+            lane_max_gap_ms=2000,
+            lane_center_fallback=False,
+            lane_min_center_displacement_px=12.0,
+            lane_max_stationary_iou=0.84,
+            lane_max_step_px=260.0,
+            lane_use_bbox_center=False,
+            lane_instant_crossing_buffer_px=5.0,
+            lane_accept_visual_tracked=True,
+            red_light_max_gap_ms=2200,
+            red_light_min_penetration_px=8.0,
+            red_light_allow_opposite_lane_entry=True,
+            red_light_stop_line_margin_px=18.0,
+            red_light_min_center_displacement_px=14.0,
+            red_light_max_stationary_iou=0.82,
+            red_light_max_step_px=260.0,
+            red_light_require_same_road_destination=True,
+            red_light_accept_visual_tracked=True,
+            max_frame_gap=2,
+            rearm_cooldown_ms=3000,
+        )
+
     def reset(self) -> None:
         self._emitted_event_ids.clear()
         self._manual_control = False

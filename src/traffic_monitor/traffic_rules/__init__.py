@@ -13,7 +13,13 @@ from .schemas import (
     TrackObservation,
     ViolationEvent,
 )
-from .signal_controller import FakeSerialAdapter, PySerialAdapter, SignalController, TimelineGenerator
+from .signal_controller import (
+    FSMSchedule,
+    FSMStep,
+    PhaseConfig,
+    build_fsm_schedule,
+    validate_phases,
+)
 
 __all__ = [
     "RuleEngine",
@@ -26,8 +32,9 @@ __all__ = [
     "SignalTimeline",
     "SignalChange",
     "ViolationEvent",
-    "TimelineGenerator",
-    "SignalController",
-    "FakeSerialAdapter",
-    "PySerialAdapter",
+    "PhaseConfig",
+    "FSMStep",
+    "FSMSchedule",
+    "validate_phases",
+    "build_fsm_schedule",
 ]

@@ -11,7 +11,6 @@ class Application {
     this.currentStep = 1;
     this.selectedSourceType = "mp4"; // "mp4" or "live"
     this.currentVideo = "vd3.mp4";
-    this.currentTrackingRunId = null;
     this.currentSceneId = null;
     this.currentRuleRunId = null;
     this.isSaving = false;
@@ -35,7 +34,7 @@ class Application {
     // Create the components synchronously so inline onclick handlers can rely on
     // the global references even before the async init() finishes loading data.
     if (this.player) return;
-    this.player = new VideoCanvasPlayer("mainVideo", "overlayCanvas");
+    this.player = new VideoCanvasPlayer(null, "overlayCanvas");
     this.signalPanel = new SignalPanel();
     this.editor = new RoadConventionEditor("editorCanvas");
     this.eventsManager = new ViolationEventsManager(this.player);
@@ -158,16 +157,6 @@ class Application {
     this.setupComponents();
     this._restoreSceneOverlayPreference();
 
-    // Recorded footage has no synchronized signal data; show only its playback time.
-    if (this.player.video) {
-      this.player.video.addEventListener("timeupdate", () => {
-        const cur = (this.player.video.currentTime || 0).toFixed(1);
-        const dur = (this.player.video.duration || 0).toFixed(1);
-        const display = document.getElementById("timecodeDisplay");
-        if (display) display.textContent = `${cur}s / ${dur}s`;
-      });
-    }
-
     // Populate video dropdown
     await this.loadVideoList();
 
@@ -226,12 +215,10 @@ class Application {
       if (modal) modal.style.display = "flex";
       if (editorEl) editorEl.style.display = "none";
       if (monitorEl) monitorEl.style.display = "none";
-      if (this.player && this.player.video) this.player.video.pause();
     } else if (step === 2) {
       if (modal) modal.style.display = "none";
       if (editorEl) editorEl.style.display = "flex";
       if (monitorEl) monitorEl.style.display = "none";
-      if (this.player && this.player.video) this.player.video.pause();
 
       setTimeout(() => {
         if (this.editor) this.editor.resizeCanvas();
@@ -248,23 +235,15 @@ class Application {
         if (this.player) this.player.resizeCanvas();
       }, 50);
 
-      const rulesButton = document.getElementById("rulesRunButton");
-      const trackingControl = document.getElementById("trackingControl");
       const signalContextNote = document.getElementById("signalContextNote");
       const mp4PlaybackBar = document.getElementById("mp4PlaybackBar");
       const timecodeDisplay = document.getElementById("timecodeDisplay");
-      if (rulesButton) rulesButton.style.display = "none";
-      if (trackingControl) trackingControl.style.display = "none";
       if (mp4PlaybackBar) mp4PlaybackBar.style.display = this.selectedSourceType === "mp4" ? "flex" : "none";
       if (timecodeDisplay) timecodeDisplay.style.display = this.selectedSourceType === "mp4" ? "none" : "inline";
       if (signalContextNote) signalContextNote.textContent = this.selectedSourceType === "mp4"
         ? "Video mẫu không có dữ liệu pha đèn: bảng đèn chạy độc lập, không dùng để chấm vượt đèn đỏ."
         : "Camera trực tiếp: pha đèn được dùng để xét vượt đèn đỏ.";
 
-      if (this.player && this.player.video) {
-        this.player.video.pause?.();
-        this.player.video.style.display = "none";
-      }
       let liveImg = document.getElementById("liveMonitorImg");
       if (!liveImg) {
         liveImg = document.createElement("img");
@@ -374,80 +353,8 @@ class Application {
     }
   }
 
-  async loadTrackingRuns() {
-    const source = this.currentVideo;
-    const res = await fetch(`/api/tracking/runs/?source=${encodeURIComponent(source)}`);
-    if (!res.ok) throw new Error("Không đọc được danh sách bản nhận diện");
-    const data = await res.json();
-    if (source !== this.currentVideo) return;
-    const runs = data.runs || [];
-    this.availableRuns = runs;
-    this.currentTrackingRunId = runs.find((run) => run.complete && run.algorithm === "3")?.run_id || null;
-    const select = document.getElementById("trackingRunSelect");
-    if (select) {
-      select.innerHTML = "";
-      if (!this.currentTrackingRunId) select.add(new Option("Chưa có bản YOLOv8n đầy đủ", ""));
-      for (const run of runs) {
-        const coverage = run.source_frames
-          ? ` / ${run.source_frames} khung hình` : " khung hình";
-        const label = run.complete ? "đầy đủ" : "chưa đủ";
-        const algorithm = { "3": "YOLOv8n", "2": "MOG2 (không phân loại xe)", "1": "YOLO11s" }[run.algorithm] || "thuật toán chưa rõ";
-        select.add(new Option(`${algorithm} · ${run.run_id} (${run.processed_frames}${coverage}, ${label})`, run.run_id));
-      }
-      select.value = this.currentTrackingRunId || "";
-    }
-    return runs;
-  }
-
-  async ensureTrackingRun() {
-    if (this.currentTrackingRunId) return;
-    const source = this.currentVideo;
-    this._setMonitoringBadge("Đang nhận diện video bằng YOLO; có thể mất vài phút...", "yellow");
-
-    // Reuse an already queued/running job for the same video instead of spawning
-    // a duplicate worker that would fork the same output directory.
-    const sourceName = (value) => String(value || "").split(/[\\/]/).pop();
-    let job = null;
-    try {
-      const jobsResponse = await fetch("/api/tracking/jobs/");
-      if (jobsResponse.ok) {
-        const jobsData = await jobsResponse.json();
-        job = (jobsData.jobs || []).find((item) =>
-          (item.status === "QUEUED" || item.status === "RUNNING")
-          && String(item.algorithm) === "3"
-          && sourceName(item.source_path) === source) || null;
-      }
-    } catch (e) {
-      console.warn("Không đọc được danh sách tác vụ nhận diện:", e);
-    }
-
-    if (!job) {
-      const response = await fetch("/api/tracking/jobs/", {
-        method: "POST", headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ source, algorithm: "3", width: 1280 }),
-      });
-      job = await response.json();
-      if (!response.ok) throw new Error(job.error || "Không tạo được tác vụ nhận diện");
-    }
-
-    while (this.currentStep === 3 && this.selectedSourceType === "mp4" && this.currentVideo === source) {
-      await new Promise((resolve) => setTimeout(resolve, 2000));
-      const statusResponse = await fetch(`/api/tracking/jobs/${encodeURIComponent(job.job_id)}/`);
-      if (!statusResponse.ok) throw new Error("Không đọc được trạng thái nhận diện");
-      const status = await statusResponse.json();
-      if (status.status === "FAILED") throw new Error(status.error_text || "Nhận diện video thất bại");
-      if (status.status === "DONE") {
-        await this.loadTrackingRuns();
-        if (!this.currentTrackingRunId) throw new Error("Tác vụ hoàn thành nhưng thiếu dữ liệu tracking");
-        this.player.setRun(this.currentTrackingRunId);
-        return;
-      }
-    }
-  }
-
   onVideoDropdownChange(val) {
     this.currentVideo = val;
-    this.currentTrackingRunId = null;
   }
 
   async handleFileUpload(input) {
@@ -465,7 +372,6 @@ class Application {
       alert("Đã tải lên video: " + data.filename);
       await this.loadVideoList();
       this.currentVideo = data.filename;
-      this.currentTrackingRunId = null;
       const sel = document.getElementById("videoSelect");
       if (sel) sel.value = data.filename;
     } catch (e) {
@@ -830,51 +736,6 @@ class Application {
       if (response.ok) this.signalPanel.applyServerState(data);
       else console.warn("Máy chủ chưa nhận được cấu hình đèn:", data.error || response.status);
     }).catch((e) => console.warn("Không cập nhật được tín hiệu đèn:", e));
-  }
-
-  // --- STEP 3: MONITORING & RULE EXECUTION ---
-  async triggerRerunRules() {
-    if (this.selectedSourceType === "live") return;
-    if (!this.currentTrackingRunId) {
-      this._setMonitoringBadge("Chưa có bản nhận diện cho video này", "yellow");
-      return;
-    }
-    try {
-      this._setMonitoringBadge("Đang quét vi phạm...", "yellow");
-      const res = await fetch("/api/rules/run/", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({
-          tracking_run_id: this.currentTrackingRunId,
-          source_id: this.currentVideo,
-          scene_config_id: this.currentSceneId,
-        }),
-      });
-      const data = await res.json();
-      if (res.ok) {
-        this.currentRuleRunId = data.rule_run_id;
-        await this.eventsManager.loadEvents(this.currentRuleRunId);
-        this._setMonitoringBadge(`Đã quét xong · ${data.events_count} vi phạm (không chấm vượt đèn đỏ)`, "green");
-      } else {
-        throw new Error(data.error || "Quét vi phạm thất bại");
-      }
-    } catch (e) {
-      console.error("Error running rules:", e);
-      this._setMonitoringBadge(`Lỗi quét vi phạm: ${e.message}`, "red");
-    }
-  }
-
-  onTrackingRunChange(runId) {
-    this.currentTrackingRunId = runId || null;
-    this.currentRuleRunId = null;
-    this.eventsManager.reset();
-    const run = this.availableRuns?.find((item) => item.run_id === runId);
-    if (run?.algorithm === "2") {
-      this._setMonitoringBadge("MOG2 chỉ bám vật chuyển động; nhãn xe là unknown. Chọn YOLOv8n để phân loại xe.", "yellow");
-    }
-    if (this.player) {
-      this.player.setRun(this.currentTrackingRunId);
-    }
   }
 }
 

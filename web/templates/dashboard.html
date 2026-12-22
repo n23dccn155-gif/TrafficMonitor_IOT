@@ -150,7 +150,6 @@
       <!-- STATE 3: Monitoring Viewport (Live Video Player & Overlays) -->
       <div id="monitorContainer" style="display:none; flex-direction:column; height:100%; width:100%;">
         <div class="monitor-viewport-wrapper">
-          <video id="mainVideo" controls crossorigin="anonymous" playsinline></video>
           <canvas id="overlayCanvas"></canvas>
         </div>
 
@@ -178,13 +177,6 @@
             >
               👁 Ẩn đường và quỹ đạo
             </button>
-            <span id="trackingControl" style="display:inline-flex; align-items:center; gap:0.5rem;">
-              <label style="font-size:0.75rem; color:var(--text-muted);">Hiển thị Box xe:</label>
-              <select id="trackingRunSelect" style="font-size:0.75rem; padding:3px 6px;" onchange="app.onTrackingRunChange(this.value)">
-                <option value="">Đang tìm bản nhận diện...</option>
-              </select>
-            </span>
-            <button id="rulesRunButton" class="btn-outline" style="font-size:0.75rem; padding:4px 8px;" onclick="app.triggerRerunRules()">⚡ Quét Vi Phạm</button>
           </div>
         </div>
       </div>
@@ -379,6 +371,7 @@
 
   <!-- Scripts -->
   <script src="/static/js/player.js?v={{ static_version }}"></script>
+  <script src="/static/js/signal-fsm.js?v={{ static_version }}"></script>
   <script src="/static/js/signal.js?v={{ static_version }}"></script>
   <script src="/static/js/scene-geometry.js?v={{ static_version }}"></script>
   <script src="/static/js/editor.js?v={{ static_version }}"></script>

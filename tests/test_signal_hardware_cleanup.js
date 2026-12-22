@@ -65,6 +65,7 @@ global.fetch = async (url, options) => {
   return { ok: true, json: async () => ({ connected: true, port: "COM7" }) };
 };
 
+vm.runInThisContext(fs.readFileSync(path.join(__dirname, "../web/static/js/signal-fsm.js"), "utf8"));
 vm.runInThisContext(fs.readFileSync(path.join(__dirname, "../web/static/js/signal.js"), "utf8"));
 vm.runInThisContext(fs.readFileSync(path.join(__dirname, "../web/static/js/app.js"), "utf8"));
 

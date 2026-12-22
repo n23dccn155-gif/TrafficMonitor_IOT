@@ -59,6 +59,7 @@ global.fetch = async (_url, options) => {
   return { ok: true };
 };
 
+vm.runInThisContext(fs.readFileSync(path.join(__dirname, "../web/static/js/signal-fsm.js"), "utf8"));
 vm.runInThisContext(fs.readFileSync(path.join(__dirname, "../web/static/js/signal.js"), "utf8"));
 
 function setInputs(gA, yA, arA, gB, yB, arB) {
@@ -214,10 +215,10 @@ async function main() {
   // 3) allRedAfter = 0 skips clearance phase cleanly
   setInputs(5, 2, 0, 4, 1, 0);
   assert.equal(panel.applyTimedConfig("immediate", fakeNow), true);
-  panel.syncToVideoTime(7.0);
-  assert.equal(panel.currentPhase, "B_GREEN");
-  assert.equal(getEl("bulbA_red_count").textContent, "5");
-  assert.equal(getEl("bulbB_green_count").textContent, "4");
+  const zeroEval = IntersectionFSM.evaluateOffset(panel.fsm.schedule, 7000);
+  assert.equal(zeroEval.phase, "B_GREEN");
+  assert.equal(zeroEval.roads.A.remainingSec, 5);
+  assert.equal(zeroEval.roads.B.remainingSec, 4);
 
   // 4) Validation rejects green < 1, yellow < 1, allRed < 0, non-integers
   setInputs(0, 2, 0, 4, 1, 0);
@@ -242,12 +243,12 @@ async function main() {
   assert.equal(ev24.roads.C.remainingSec, 1);
   assert.equal(ev24.roads.B.remainingSec, 26);
 
-  // 6) saveTimelineToBackend emits strictly sequential 6-state FSM (no concurrent green)
+  // 6) generateTimelineChanges emits strictly sequential 6-state FSM (no concurrent green)
   setInputs(40, 2, 3, 20, 2, 6);
   panel.applyTimedConfig("immediate", fakeNow);
-  await panel.saveTimelineToBackend();
+  const changes = panel.fsm.generateTimelineChanges(73000);
   assert.deepEqual(
-    savedTimeline.changes.slice(0, 6).map((c) => [c.at_video_ms, c.phase]),
+    changes.slice(0, 6).map((c) => [c.at_video_ms, c.phase]),
     [
       [0, "A_GREEN"],
       [40000, "A_YELLOW"],

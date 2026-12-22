@@ -261,7 +261,7 @@ class ViolationEventsManager {
           item.classList.add("active");
 
           this.displayViolationInCard(ev);
-          if (this.player && !this.player.liveMode) {
+          if (this.player && !this.player.liveMode && typeof this.player.seek === "function") {
             this.player.seek(ev.event_timestamp_ms);
           } else if (typeof this.onSeekRequest === "function") {
             this.onSeekRequest(ev.event_timestamp_ms);

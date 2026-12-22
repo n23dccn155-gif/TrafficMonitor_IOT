@@ -1,34 +1,25 @@
 """Backend tests for TrafficMonitor IoT.
-Tests HTTP Range, Path Traversal security, Evidence extraction, Job states, and Event deduplication.
+Tests HTTP Range, Path Traversal security, Evidence rendering, Event review/dedup,
+Upload lock protection, and 100% local-control enforcement on @csrf_exempt endpoints.
 """
 import json
-import os
-import tempfile
-from pathlib import Path
 from unittest.mock import patch
 
 import numpy as np
 import pytest
-from django.conf import settings
 from django.db import IntegrityError
-from django.test import Client, RequestFactory
-from django.test import override_settings
+from django.test import Client, RequestFactory, override_settings
 
 from monitor.models import (
     RuleRunRecord,
     SceneConfigRecord,
-    SignalTimelineRecord,
-    TrackingJob,
-    VideoAsset,
     ViolationEventRecord,
 )
 from monitor.services.droidcam_service import DroidCamManager
 from monitor.services.evidence_service import (
-    create_violation_evidence,
     render_violation_evidence_from_frame,
     violation_rule_label,
 )
-from monitor.services.track_service import find_run_output_dir, get_windowed_tracks
 from monitor.services.video_service import get_safe_video_path
 
 
@@ -42,13 +33,15 @@ def test_dashboard_renders(client):
     res = client.get("/")
     assert res.status_code == 200
     assert b"TRAFFIC MONITOR IoT" in res.content
-    assert b"mainVideo" in res.content
     assert b"overlayCanvas" in res.content
+    assert b"signal-fsm.js" in res.content
+    assert b"mainVideo" not in res.content
+    assert b"trackingRunSelect" not in res.content
+    assert b"rulesRunButton" not in res.content
 
 
 @pytest.mark.django_db
-def test_scene_config_and_timeline_apis(client):
-    # Create scene config
+def test_scene_config_api_creates_versioned_configs(client):
     res = client.post(
         "/api/scene-configs/",
         data=json.dumps({"source_id": "vd3.mp4", "scene_id": "scene_vd3_test", "roads": {}}),
@@ -57,37 +50,13 @@ def test_scene_config_and_timeline_apis(client):
     assert res.status_code == 201
     assert res.json()["version"] == 1
 
-    # Create timeline
-    res = client.post(
-        "/api/signal-timelines/",
-        data=json.dumps({"video_id": "vd3.mp4", "timeline_id": "timeline_vd3_test", "changes": []}),
+    res2 = client.post(
+        "/api/scene-configs/",
+        data=json.dumps({"source_id": "vd3.mp4", "scene_id": "scene_vd3_test", "roads": {}}),
         content_type="application/json",
     )
-    assert res.status_code == 201
-    assert res.json()["version"] == 1
-
-
-@pytest.mark.django_db
-def test_sample_video_rules_do_not_require_signal_timeline(client, tmp_path):
-    """A sample MP4 can be scanned without inventing traffic-light phases."""
-    source = "sample.mp4"
-    run_dir = tmp_path / "outputs" / "runs" / "sample_run"
-    run_dir.mkdir(parents=True)
-    (run_dir / "summary.json").write_text(json.dumps({"source": source}), encoding="utf-8")
-    (run_dir / "tracks.jsonl").write_text("", encoding="utf-8")
-    raw_dir = tmp_path / "raw"
-    raw_dir.mkdir()
-    (raw_dir / source).write_bytes(b"sample")
-    scene = SceneConfigRecord.objects.create(
-        scene_id="sample_scene", source_id=source, data_json={"roads": {}},
-    )
-    payload = {"tracking_run_id": "sample_run", "source_id": source, "scene_config_id": scene.scene_id}
-    with override_settings(BASE_DIR=tmp_path, DATA_RAW_DIR=raw_dir):
-        res = client.post("/api/rules/run/", data=json.dumps(payload), content_type="application/json")
-    assert res.status_code == 200
-    assert res.json()["events_count"] == 0
-    assert RuleRunRecord.objects.get(rule_run_id=res.json()["rule_run_id"]).signal_timeline is None
-
+    assert res2.status_code == 201
+    assert res2.json()["version"] == 2
 
 
 @pytest.mark.django_db
@@ -109,80 +78,13 @@ def test_path_traversal_prevention(client):
     with pytest.raises((PermissionError, Exception)):
         get_safe_video_path("../../windows/system32/cmd.exe")
 
-    # API request with forbidden path
     res = client.get("/api/videos/..%2F..%2Fwindows/stream/")
     assert res.status_code in (400, 403, 404)
 
 
 @pytest.mark.django_db
-def test_evidence_service_generates_full_and_crop_images():
-    """Verify evidence service extracts 1 panoramic full-frame with box + 1 crop image."""
-    video_path = settings.DATA_RAW_DIR / "vd3.mp4"
-    if not video_path.is_file():
-        pytest.skip("vd3.mp4 not present")
-
-    full_url, crop_url = create_violation_evidence(
-        video_path=video_path,
-        event_id="test_evidence_event_01",
-        timestamp_ms=1000,
-        track_id=77,
-        bbox_xyxy=[300, 200, 450, 350],
-        rule_type="red_light",
-    )
-
-    assert full_url.startswith("/media/evidence/test_evidence_event_01_full.jpg")
-    assert crop_url.startswith("/media/evidence/test_evidence_event_01_crop.jpg")
-
-    # Verify physical existence on disk
-    full_disk = settings.MEDIA_ROOT / "evidence" / "test_evidence_event_01_full.jpg"
-    crop_disk = settings.MEDIA_ROOT / "evidence" / "test_evidence_event_01_crop.jpg"
-    assert full_disk.is_file()
-    assert crop_disk.is_file()
-    assert full_disk.stat().st_size > 0
-    assert crop_disk.stat().st_size > 0
-
-
-@pytest.mark.django_db
-def test_rules_run_rejects_path_traversal_tracking_run_id(client):
-    """tracking_run_id must be a safe run directory name, never a path."""
-    res = client.post(
-        "/api/rules/run/",
-        data=json.dumps({"tracking_run_id": "../../windows/system32", "source_id": "vd3.mp4"}),
-        content_type="application/json",
-    )
-    assert res.status_code == 404
-    assert "tracks.jsonl not found" in res.json()["error"]
-
-
-def test_find_run_output_dir_rejects_unsafe_ids(tmp_path):
-    runs_dir = tmp_path / "outputs" / "runs"
-    (runs_dir / "run_ok").mkdir(parents=True)
-    with override_settings(BASE_DIR=tmp_path):
-        assert find_run_output_dir("run_ok") is not None
-        for bad in ("../run_ok", "..", "", "run ok", "run/child", "run\\child", "run_ok/.."):
-            assert find_run_output_dir(bad) is None
-        # The windowed reader never escapes outputs/runs either.
-        assert get_windowed_tracks("../run_ok")["found"] is False
-
-
-@pytest.mark.django_db
-def test_track_window_rejects_bad_integers(client):
-    assert client.get("/api/tracking/runs/run_ok/tracks/?from_ms=abc").status_code == 400
-    assert client.get("/api/tracking/runs/run_ok/tracks/?to_ms=abc").status_code == 400
+def test_video_snapshot_rejects_bad_integer(client):
     assert client.get("/api/videos/vd3.mp4/snapshot/?at_ms=abc").status_code == 400
-
-
-@pytest.mark.django_db
-def test_rules_run_rejects_non_object_json_and_bad_job_limits(client):
-    res = client.post("/api/rules/run/", data=json.dumps([]), content_type="application/json")
-    assert res.status_code == 400
-    assert res.json()["error"] == "JSON object required"
-    res = client.post(
-        "/api/tracking/jobs/",
-        data=json.dumps({"source": "vd3.mp4", "width": "abc"}),
-        content_type="application/json",
-    )
-    assert res.status_code == 400
 
 
 @pytest.mark.django_db
@@ -279,18 +181,17 @@ def test_duplicate_event_prevention_constraint():
     )
 
     from django.db import transaction
-    # Attempt duplicate insert inside atomic block
+
     with pytest.raises(IntegrityError):
         with transaction.atomic():
             ViolationEventRecord.objects.create(
                 event_id="unique_run_01_trk5_red_light",
                 rule_type="red_light",
                 track_id=5,
-                event_timestamp_ms=5033,  # Next frame
+                event_timestamp_ms=5033,
                 bbox_xyxy=[105, 100, 205, 200],
             )
 
-    # Count must remain exactly 1
     assert ViolationEventRecord.objects.filter(event_id="unique_run_01_trk5_red_light").count() == 1
 
 
@@ -305,7 +206,6 @@ def test_droidcam_mock_connection():
     assert status["connected"] is True
     assert status["is_mock"] is True
 
-    # Check JPEG preview
     import time
     time.sleep(0.1)
     jpeg = mgr.get_latest_jpeg()
@@ -316,8 +216,11 @@ def test_droidcam_mock_connection():
 
 @pytest.mark.django_db
 def test_empty_camera_url_does_not_start_mock(client):
-    response = client.post("/api/live/connect/", data=json.dumps({"url": ""}),
-                           content_type="application/json")
+    response = client.post(
+        "/api/live/connect/",
+        data=json.dumps({"url": ""}),
+        content_type="application/json",
+    )
     assert response.status_code == 400
     assert DroidCamManager.get_instance().get_status()["connected"] is False
 
@@ -330,67 +233,17 @@ def test_droidcam_reconnect_and_snapshot(client):
     import time
     time.sleep(0.1)
 
-    # Test snapshot API
     res = client.get("/api/videos/live/snapshot/")
     assert res.status_code == 200
     assert res.headers["Cache-Control"].startswith("no-cache")
     assert len(res.content) > 100
 
-    # Test stop and reconnect
     mgr.connect("mock://droidcam")
     time.sleep(0.1)
     res2 = client.get("/api/videos/live/snapshot/")
     assert res2.status_code == 200
     assert len(res2.content) > 100
     mgr.stop()
-
-
-@pytest.mark.django_db
-def test_tracking_runs_choose_complete_matching_video(client, tmp_path):
-    runs_dir = tmp_path / "outputs" / "runs"
-    for run_id, source, processed in (
-        ("run_001", r"C:\data\vd3.mp4", 100),
-        ("run_002", r"C:\data\vd3.mp4", 40),
-        ("run_003", r"C:\data\vd2.mp4", 100),
-    ):
-        run_dir = runs_dir / run_id
-        run_dir.mkdir(parents=True)
-        (run_dir / "summary.json").write_text(json.dumps({
-            "source": source, "source_frames": 100, "processed_frames": processed,
-        }), encoding="utf-8")
-        (run_dir / "tracks.jsonl").write_text("", encoding="utf-8")
-    with override_settings(BASE_DIR=tmp_path):
-        response = client.get("/api/tracking/runs/?source=vd3.mp4")
-        assert response.status_code == 200
-        runs = response.json()["runs"]
-        assert [run["run_id"] for run in runs] == ["run_001", "run_002"]
-        assert [run["complete"] for run in runs] == [True, False]
-        rejected = client.post("/api/rules/run/", data=json.dumps({
-            "tracking_run_id": "run_001", "source_id": "vd2.mp4",
-        }), content_type="application/json")
-        assert rejected.status_code == 400
-        assert "không thuộc video" in rejected.json()["error"]
-
-
-@pytest.mark.django_db
-def test_tracking_runs_identify_yolo_and_mog2(client, tmp_path):
-    runs_dir = tmp_path / "outputs" / "runs"
-    for run_id, algorithm_data in (
-        ("run_001", {"weights": r"C:\models\yolov8n.pt"}),
-        ("run_002", {"algorithm": "MOG2 foreground + Kalman blob tracking"}),
-    ):
-        run_dir = runs_dir / run_id
-        run_dir.mkdir(parents=True)
-        (run_dir / "summary.json").write_text(json.dumps({
-            "source": r"C:\data\vd1.mp4", "source_frames": 100,
-            "processed_frames": 100, **algorithm_data,
-        }), encoding="utf-8")
-        (run_dir / "tracks.jsonl").write_text("", encoding="utf-8")
-    with override_settings(BASE_DIR=tmp_path):
-        runs = client.get("/api/tracking/runs/?source=vd1.mp4").json()["runs"]
-    assert [(run["run_id"], run["algorithm"]) for run in runs] == [
-        ("run_001", "3"), ("run_002", "2"),
-    ]
 
 
 def test_evidence_pillow_label_is_red_and_crop_omits_banner(tmp_path):
@@ -407,7 +260,6 @@ def test_evidence_pillow_label_is_red_and_crop_omits_banner(tmp_path):
             bbox_xyxy=[100, 100, 180, 180],
             rule_type="red_light",
         )
-        # Also test a bbox touching the top edge (y1 == 0) does not squash the badge.
         render_violation_evidence_from_frame(
             frame=frame,
             event_id="top_edge_ev",
@@ -421,12 +273,10 @@ def test_evidence_pillow_label_is_red_and_crop_omits_banner(tmp_path):
     full_img = cv2.imread(str(tmp_path / "evidence" / "red_badge_ev_full.jpg"))
     crop_img = cv2.imread(str(tmp_path / "evidence" / "red_badge_ev_crop.jpg"))
     assert full_img is not None and crop_img is not None
-    # Verify the badge above the box contains red background pixels and zero blue-swapped pixels.
     badge_region = full_img[80:100, 100:180]
     has_red_bg = np.any((badge_region[:, :, 2] > 180) & (badge_region[:, :, 0] < 60))
     has_blue_bg = np.any((badge_region[:, :, 0] > 180) & (badge_region[:, :, 2] < 60))
     assert has_red_bg and not has_blue_bg
-    # _crop.jpg must NOT draw the banner above the box (top border remains white background).
     assert int(crop_img[2, 2, 0]) > 200 and int(crop_img[2, 2, 1]) > 200 and int(crop_img[2, 2, 2]) > 200
     top_img = cv2.imread(str(tmp_path / "evidence" / "top_edge_ev_full.jpg"))
     assert top_img is not None
@@ -434,44 +284,15 @@ def test_evidence_pillow_label_is_red_and_crop_omits_banner(tmp_path):
 
 @pytest.mark.django_db
 def test_views_reject_boolean_ints_and_null_config_strings(client):
-    bad_width = client.post(
-        "/api/tracking/jobs/",
-        data=json.dumps({"source": "vd3.mp4", "width": True}),
-        content_type="application/json",
-    )
-    assert bad_width.status_code == 400
-
     bad_limit = client.get("/api/events/?limit=True")
     assert bad_limit.status_code == 400
 
-    for endpoint, payload in (
-        ("/api/scene-configs/", {"source_id": None, "scene_id": "s1"}),
-        ("/api/scene-configs/", {"source_id": "vd3.mp4", "scene_id": ""}),
-        ("/api/signal-timelines/", {"video_id": None}),
-        ("/api/signal-timelines/", {"video_id": "vd3.mp4", "timeline_id": ""}),
+    for payload in (
+        {"source_id": None, "scene_id": "s1"},
+        {"source_id": "vd3.mp4", "scene_id": ""},
     ):
-        res = client.post(endpoint, data=json.dumps(payload), content_type="application/json")
+        res = client.post("/api/scene-configs/", data=json.dumps(payload), content_type="application/json")
         assert res.status_code == 400
-
-
-@pytest.mark.django_db
-def test_job_manager_reconciles_stale_jobs_and_rejects_bad_inputs(tmp_path):
-    from monitor.services.job_service import JobManager
-
-    stale = TrackingJob.objects.create(
-        job_id="run_stale_01", source_path="vd3.mp4", status="RUNNING",
-    )
-    reconciled = JobManager.reconcile_stale_jobs()
-    assert reconciled >= 1
-    stale.refresh_from_db()
-    assert stale.status == "FAILED"
-    assert stale.finished_at is not None
-
-    with override_settings(DATA_RAW_DIR=tmp_path):
-        with pytest.raises(ValueError):
-            JobManager.start_job("vd3.mp4", algorithm="99")
-        with pytest.raises(PermissionError):
-            JobManager.start_job("http://192.168.1.5:4747/video", algorithm="3")
 
 
 def test_sqlite_connection_hook_enables_wal_and_busy_timeout(tmp_path):
@@ -518,57 +339,27 @@ def test_evidence_unicode_path_and_ascii_fallback_at_top_edge(tmp_path):
             img_bytes = (unicode_dir / "evidence" / "ev_nofont_top_full.jpg").read_bytes()
             decoded = cv2.imdecode(np.frombuffer(img_bytes, dtype=np.uint8), cv2.IMREAD_COLOR)
             assert decoded is not None
-            # Top 20px inside badge area must have red background pixels (BGR red: R > 180, B < 60).
             top_band = decoded[0:20, 20:140]
             assert np.any((top_band[:, :, 2] > 180) & (top_band[:, :, 0] < 60))
 
 
 @pytest.mark.django_db
-def test_round3_views_validation_and_consistency(client, tmp_path):
+def test_views_validation_events_and_upload_safety(client, tmp_path):
     import cv2
     from django.core.files.uploadedfile import SimpleUploadedFile
 
-    # 1. scene_configs_api & signal_timelines_api reject malformed structures with 400.
+    # 1. scene_configs_api rejects malformed structures with 400.
     bad_scene = client.post(
         "/api/scene-configs/",
         data=json.dumps({"source_id": "vd3.mp4", "scene_id": "bad_s", "roads": "not_a_dict"}),
         content_type="application/json",
     )
     assert bad_scene.status_code == 400
-    bad_timeline = client.post(
-        "/api/signal-timelines/",
-        data=json.dumps({"video_id": "vd3.mp4", "timeline_id": "bad_t", "changes": "not_a_list"}),
-        content_type="application/json",
-    )
-    assert bad_timeline.status_code == 400
 
-    # 2. Distinct scene_ids at same version generate distinct rule_run_ids.
-    raw_dir = tmp_path / "raw"
-    raw_dir.mkdir()
-    (raw_dir / "v.mp4").write_bytes(b"mp4")
-    run_dir = tmp_path / "outputs" / "runs" / "run_same_ver"
-    run_dir.mkdir(parents=True)
-    (run_dir / "tracks.jsonl").write_text("", encoding="utf-8")
-    (run_dir / "summary.json").write_text(json.dumps({"source": "v.mp4"}), encoding="utf-8")
-    SceneConfigRecord.objects.create(scene_id="scene_alpha", version=1, source_id="v.mp4", data_json={"roads": {}})
-    SceneConfigRecord.objects.create(scene_id="scene_beta", version=1, source_id="v.mp4", data_json={"roads": {}})
-    with override_settings(BASE_DIR=tmp_path, DATA_RAW_DIR=raw_dir):
-        r1 = client.post(
-            "/api/rules/run/",
-            data=json.dumps({"tracking_run_id": "run_same_ver", "source_id": "v.mp4", "scene_config_id": "scene_alpha"}),
-            content_type="application/json",
-        )
-        r2 = client.post(
-            "/api/rules/run/",
-            data=json.dumps({"tracking_run_id": "run_same_ver", "source_id": "v.mp4", "scene_config_id": "scene_beta"}),
-            content_type="application/json",
-        )
-    assert r1.status_code == 200 and r2.status_code == 200
-    assert r1.json()["rule_run_id"] != r2.json()["rule_run_id"]
-
-    # 3. events_list_api returns total matching count when ?limit is supplied,
+    # 2. events_list_api returns total matching count when ?limit is supplied,
     # and event_review_api stores "" rather than "None" when review_note is null.
-    rr = RuleRunRecord.objects.get(rule_run_id=r1.json()["rule_run_id"])
+    scene = SceneConfigRecord.objects.create(scene_id="scene_alpha", version=1, source_id="v.mp4", data_json={"roads": {}})
+    rr = RuleRunRecord.objects.create(rule_run_id="live_test_run_01", scene_config=scene)
     for idx in range(3):
         ViolationEventRecord.objects.create(
             event_id=f"ev_tot_{idx}", rule_run=rr, rule_type="red_light",
@@ -587,8 +378,11 @@ def test_round3_views_validation_and_consistency(client, tmp_path):
     assert reviewed.status_code == 200
     assert reviewed.json()["review_note"] == ""
 
-    # 4. video_upload_api rejects corrupt MP4 without overwriting existing good file,
-    # rejects filenames > 200 chars, and accepts a valid OpenCV-readable MP4.
+    # 3. video_upload_api rejects corrupt MP4 without overwriting existing good file,
+    # rejects filenames > 200 chars, handles active-playback/Windows locks with 409,
+    # and accepts a valid OpenCV-readable MP4.
+    raw_dir = tmp_path / "raw"
+    raw_dir.mkdir()
     with override_settings(DATA_RAW_DIR=raw_dir):
         valid_sample = tmp_path / "valid_upload.mp4"
         writer = cv2.VideoWriter(str(valid_sample), cv2.VideoWriter_fourcc(*"mp4v"), 10.0, (64, 64))
@@ -649,3 +443,42 @@ def test_round3_views_validation_and_consistency(client, tmp_path):
             {"file": SimpleUploadedFile("a" * 205 + ".mp4", valid_bytes, content_type="video/mp4")},
         )
         assert too_long.status_code == 400
+
+
+@pytest.mark.django_db
+def test_all_csrf_exempt_endpoints_enforce_local_control(client):
+    """Every @csrf_exempt endpoint registered in monitor.urls must block non-local and cross-origin writes."""
+    from monitor.urls import urlpatterns
+
+    csrf_exempt_routes = [
+        p.name for p in urlpatterns if getattr(p.callback, "csrf_exempt", False)
+    ]
+    expected_routes = {
+        "video_upload": "/api/videos/upload/",
+        "scene_configs": "/api/scene-configs/",
+        "scene_auto_detect": "/api/scene-configs/auto-detect/",
+        "arduino_signal": "/api/arduino/signal/",
+        "event_review": "/api/events/ev_any/review/",
+        "live_connect": "/api/live/connect/",
+        "live_processing": "/api/live/processing/",
+        "live_phase": "/api/live/phase/",
+        "live_playback": "/api/live/playback/",
+    }
+    assert set(csrf_exempt_routes) == set(expected_routes.keys())
+
+    for name, url in expected_routes.items():
+        remote_res = client.post(
+            url,
+            data=json.dumps({}),
+            content_type="application/json",
+            REMOTE_ADDR="192.168.1.99",
+        )
+        assert remote_res.status_code == 403, f"{name} allowed non-local REMOTE_ADDR"
+
+        cross_origin_res = client.post(
+            url,
+            data=json.dumps({}),
+            content_type="application/json",
+            HTTP_ORIGIN="https://evil.example",
+        )
+        assert cross_origin_res.status_code == 403, f"{name} allowed cross-origin POST"

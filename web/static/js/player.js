@@ -1,23 +1,18 @@
 /**
- * Video Player with Responsive Canvas Overlay.
- * Synchronizes AI-detected vehicle bounding boxes and trajectories with video timecode.
+ * Live Responsive Canvas Overlay Player.
+ * Renders road geometry, AI-detected vehicle boxes, trajectories, and violation highlights
+ * aligned to the live MJPEG stream (both DroidCam and MP4-as-Live).
  */
 class VideoCanvasPlayer {
-  constructor(videoElementId, canvasElementId, unprocessedBadgeId) {
-    this.video = document.getElementById(videoElementId);
+  constructor(_videoElementId, canvasElementId, unprocessedBadgeId) {
     this.canvas = document.getElementById(canvasElementId);
-    this.ctx = this.canvas.getContext("2d");
-    this.badge = document.getElementById(unprocessedBadgeId);
+    this.ctx = this.canvas ? this.canvas.getContext("2d") : null;
+    this.badge = unprocessedBadgeId ? document.getElementById(unprocessedBadgeId) : null;
 
-    this.currentRunId = null;
-    this.trackFrames = new Map(); // timestamp_ms -> frameData
-    this.bufferedRanges = []; // [[fromMs, toMs], ...] merged sorted intervals
-    this.isFetchingWindow = false;
-    this.windowRequestId = 0;
     this.processingSize = [1280, 720];
     this.scene = null;
     this.showSceneOverlay = true;
-    this.liveMode = false;
+    this.liveMode = true;
     this.liveFrame = null;
     this.liveMediaSize = null;
     this.violationEvents = [];
@@ -30,13 +25,10 @@ class VideoCanvasPlayer {
 
   _bindEvents() {
     window.addEventListener("resize", () => this.resizeCanvas());
-    this.video.addEventListener("loadedmetadata", () => this.resizeCanvas());
-    this.video.addEventListener("timeupdate", () => this._checkBufferWindow());
-    this.video.addEventListener("seeked", () => this._checkBufferWindow(true));
   }
 
   resizeCanvas() {
-    if (!this.video || !this.canvas) return;
+    if (!this.canvas || !this.canvas.parentElement) return;
     const rect = this.canvas.parentElement.getBoundingClientRect();
     const width = Math.round(rect.width);
     const height = Math.round(rect.height);
@@ -64,11 +56,11 @@ class VideoCanvasPlayer {
   }
 
   setLiveMode(enabled) {
-    this.liveMode = enabled;
+    this.liveMode = Boolean(enabled);
     this.liveFrame = null;
     this.liveMediaSize = null;
     this._liveDisplayBoxes.clear();
-    if (enabled) this.setRun(null);
+    if (this.liveMode) this.violationEvents = [];
     this._renderOverlay();
   }
 
@@ -188,8 +180,8 @@ class VideoCanvasPlayer {
     const height = this.canvas.height;
     if (!sourceW || !sourceH || !width || !height) return [0, 0];
     const liveImg = document.getElementById("liveMonitorImg");
-    const mediaW = this.liveMode ? (this.liveMediaSize?.[0] || liveImg?.naturalWidth) : this.video.videoWidth;
-    const mediaH = this.liveMode ? (this.liveMediaSize?.[1] || liveImg?.naturalHeight) : this.video.videoHeight;
+    const mediaW = this.liveMediaSize?.[0] || liveImg?.naturalWidth;
+    const mediaH = this.liveMediaSize?.[1] || liveImg?.naturalHeight;
     if (!mediaW || !mediaH) return [0, 0];
     const scale = Math.min(width / mediaW, height / mediaH);
     return [
@@ -231,24 +223,6 @@ class VideoCanvasPlayer {
     }
   }
 
-  setRun(runId) {
-    this.windowRequestId++;
-    this.currentRunId = runId;
-    this.isFetchingWindow = false;
-    this.trackFrames.clear();
-    this.bufferedRanges = [];
-    this.violationEvents = [];
-    this._checkBufferWindow(true);
-  }
-
-  getCurrentTimestampMs() {
-    return Math.floor((this.video.currentTime || 0) * 1000);
-  }
-
-  seek(timestampMs) {
-    this.video.currentTime = timestampMs / 1000.0;
-  }
-
   _violationsFor(track, nowMs, segmentId = null) {
     if (!track || track.track_source === "motion" || !this.violationEvents || !this.violationEvents.length) {
       return [];
@@ -275,60 +249,9 @@ class VideoCanvasPlayer {
     return list.length ? list[list.length - 1] : null;
   }
 
-  _addBufferedRange(fromMs, toMs) {
-    const start = Math.max(0, Math.min(fromMs, toMs));
-    const end = Math.max(fromMs, toMs);
-    const merged = [];
-    for (const [a, b] of [...this.bufferedRanges, [start, end]].sort((x, y) => x[0] - y[0])) {
-      const last = merged[merged.length - 1];
-      if (!last || a > last[1]) merged.push([a, b]);
-      else last[1] = Math.max(last[1], b);
-    }
-    this.bufferedRanges = merged;
-  }
-
-  _isCovered(fromMs, toMs) {
-    return this.bufferedRanges.some(([a, b]) => a <= fromMs && toMs <= b);
-  }
-
-  async _checkBufferWindow(force = false) {
-    if (!this.currentRunId || this.isFetchingWindow) return;
-    const runId = this.currentRunId;
-    const requestId = this.windowRequestId;
-    const currentMs = this.getCurrentTimestampMs();
-
-    // Fetch whenever the next 2s are not already covered; this also handles
-    // seek jumps that leave a hole between two previously fetched windows.
-    if (force || !this._isCovered(currentMs, currentMs + 2000)) {
-      this.isFetchingWindow = true;
-      const fromMs = Math.max(0, currentMs - 2000);
-      const toMs = currentMs + 8000;
-      try {
-        const res = await fetch(`/api/tracking/runs/${encodeURIComponent(runId)}/tracks/?from_ms=${fromMs}&to_ms=${toMs}`);
-        const data = await res.json();
-        if (runId !== this.currentRunId || requestId !== this.windowRequestId) return;
-        if (data.found) {
-          this._addBufferedRange(fromMs, toMs);
-          for (const f of data.frames || []) {
-            this.trackFrames.set(f.video_timestamp_ms, f);
-            if (f.processing_size) {
-              this.processingSize = f.processing_size;
-            }
-          }
-        }
-      } catch (err) {
-        console.error("Error fetching tracks window:", err);
-      } finally {
-        if (requestId === this.windowRequestId) this.isFetchingWindow = false;
-      }
-    }
-  }
-
   _startRenderLoop() {
     const render = () => {
-      if (!this.liveMode) {
-        this._renderOverlay();
-      } else if (this.liveFrame && this._hasActiveLerp()) {
+      if (this.liveMode && this.liveFrame && this._hasActiveLerp()) {
         this._renderOverlay();
       }
       requestAnimationFrame(render);
@@ -337,28 +260,17 @@ class VideoCanvasPlayer {
   }
 
   _renderOverlay() {
+    if (!this.canvas || !this.ctx) return;
     const { width, height } = this.canvas;
     this.ctx.clearRect(0, 0, width, height);
     this._renderScene();
 
-    if (!this.currentRunId && !this.liveMode) {
+    if (!this.liveMode) {
       if (this.badge) this.badge.style.display = "none";
       return;
     }
 
-    const currentMs = this.getCurrentTimestampMs();
-
-    // Find closest frame within 100ms tolerance
-    let closestFrame = this.liveMode ? this.liveFrame : null;
-    let minDiff = 100;
-    for (const [tMs, frame] of this.liveMode ? [] : this.trackFrames) {
-      const diff = Math.abs(tMs - currentMs);
-      if (diff < minDiff) {
-        minDiff = diff;
-        closestFrame = frame;
-      }
-    }
-
+    const closestFrame = this.liveFrame;
     if (!closestFrame) {
       if (this.badge) this.badge.style.display = "block";
       return;
@@ -366,36 +278,30 @@ class VideoCanvasPlayer {
 
     if (this.badge) this.badge.style.display = "none";
 
-    const nowMs = this.liveMode ? closestFrame?.video_timestamp_ms : currentMs;
+    const nowMs = closestFrame?.video_timestamp_ms;
 
     // Compute letterbox/pillarbox viewport mapping
     const liveImg = document.getElementById("liveMonitorImg");
-    const vW = this.liveMode ? (this.liveMediaSize?.[0] || liveImg?.naturalWidth || 0) : (this.video.videoWidth || 0);
-    const vH = this.liveMode ? (this.liveMediaSize?.[1] || liveImg?.naturalHeight || 0) : (this.video.videoHeight || 0);
+    const vW = this.liveMediaSize?.[0] || liveImg?.naturalWidth || 0;
+    const vH = this.liveMediaSize?.[1] || liveImg?.naturalHeight || 0;
     if (!vW || !vH) return;
-    const cW = width;
-    const cH = height;
 
-    const scale = Math.min(cW / vW, cH / vH);
+    const scale = Math.min(width / vW, height / vH);
     const renderW = vW * scale;
     const renderH = vH * scale;
-    const offsetX = (cW - renderW) / 2;
-    const offsetY = (cH - renderH) / 2;
+    const offsetX = (width - renderW) / 2;
+    const offsetY = (height - renderH) / 2;
 
     const frameSize = closestFrame.processing_size || this.processingSize;
     const pW = frameSize[0] || vW;
     const pH = frameSize[1] || vH;
 
-    const mapCoord = (x, y) => {
-      const normX = x / pW;
-      const normY = y / pH;
-      return [offsetX + normX * renderW, offsetY + normY * renderH];
-    };
+    const mapCoord = (x, y) => [offsetX + (x / pW) * renderW, offsetY + (y / pH) * renderH];
 
     // Draw tracks
     const renderNowMs = Date.now();
     for (const trk of closestFrame.tracks || []) {
-      if (this.liveMode && trk.track_source === "motion") continue;
+      if (trk.track_source === "motion") continue;
       const [bx1, by1, bx2, by2] = this._interpolatedBbox(trk, renderNowMs);
       const [x1, y1] = mapCoord(bx1, by1);
       const [x2, y2] = mapCoord(bx2, by2);
@@ -404,13 +310,12 @@ class VideoCanvasPlayer {
 
       const violations = this._violationsFor(trk, nowMs, closestFrame?.segment_id);
 
-      // Color and line width based on vehicle type or violation
-      let color = "#3b82f6"; // blue
+      let color = "#3b82f6";
       let lineWidth = 2;
       let label = "";
 
       if (violations.length) {
-        color = "#ef4444"; // red for violation
+        color = "#ef4444";
         lineWidth = 3;
         const ruleLabels = violations.map((ev) =>
           typeof violationRuleLabel === "function"
@@ -419,28 +324,18 @@ class VideoCanvasPlayer {
         );
         label = `ID:${trk.track_id} · ${ruleLabels.join(" · ")}`;
       } else {
-        if (trk.track_source === "motion") color = "#a855f7"; // motion candidate
-        else if (trk.vehicle_type === "motorcycle") color = "#06b6d4"; // cyan
-        else if (trk.vehicle_type === "car") color = "#10b981"; // green
-        else if (trk.vehicle_type === "bus") color = "#f59e0b"; // yellow
-
-        label = trk.track_source === "motion"
-          ? `ID:M${Math.abs(trk.track_id)} ${trk.observation_kind === "detection" ? "vật thể chuyển động" : "đang giữ ID"}`
-          : `ID:${trk.track_id}`;
+        if (trk.vehicle_type === "motorcycle") color = "#06b6d4";
+        else if (trk.vehicle_type === "car") color = "#10b981";
+        else if (trk.vehicle_type === "bus") color = "#f59e0b";
+        label = `ID:${trk.track_id}`;
       }
 
-      // Draw bounding box (live coasted tracks keep solid steady look at slight alpha)
-      const isCoastedLive = this.liveMode && trk.observation_kind === "prediction";
+      const isCoastedLive = trk.observation_kind === "prediction";
       this.ctx.globalAlpha = isCoastedLive ? 0.88 : 1.0;
       this.ctx.strokeStyle = color;
       this.ctx.lineWidth = lineWidth;
-      if (!this.liveMode && trk.observation_kind && trk.observation_kind !== "detection") {
-        this.ctx.setLineDash([5, 4]);
-      } else {
-        this.ctx.setLineDash([]);
-      }
-      this.ctx.strokeRect(x1, y1, bw, bh);
       this.ctx.setLineDash([]);
+      this.ctx.strokeRect(x1, y1, bw, bh);
 
       // Draw label badge
       this.ctx.font = "bold 12px sans-serif";
@@ -475,6 +370,7 @@ class VideoCanvasPlayer {
       }
       this.ctx.globalAlpha = 1.0;
     }
+
     // A YOLO box without a ByteTrack ID is visible, but never enters the rule engine.
     for (const detection of closestFrame.yolo_detections || []) {
       const [bx1, by1, bx2, by2] = detection.bbox_xyxy;

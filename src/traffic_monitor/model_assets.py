@@ -1,4 +1,4 @@
-"""Locate or download the two official model checkpoints used by the menu."""
+"""Locate or download the official YOLO model checkpoint."""
 
 from __future__ import annotations
 
@@ -7,7 +7,7 @@ from pathlib import Path
 
 PROJECT_ROOT = Path(__file__).resolve().parents[2]
 WEIGHTS_DIR = PROJECT_ROOT / "weights"
-OFFICIAL_WEIGHTS = frozenset({"yolo11s.pt", "yolov8n.pt"})
+OFFICIAL_WEIGHTS = frozenset({"yolov8n.pt"})
 
 
 def ensure_official_weights(name: str) -> Path:

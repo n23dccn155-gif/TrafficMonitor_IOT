@@ -23,8 +23,9 @@ from src.traffic_monitor.traffic_rules.schemas import (
     TrackObservation,
 )
 from src.traffic_monitor.traffic_rules.signal_controller import (
-    FakeSerialAdapter,
-    TimelineGenerator,
+    PhaseConfig,
+    build_fsm_schedule,
+    validate_phases,
 )
 
 
@@ -509,41 +510,14 @@ def test_signal_timeline_same_ms_changes_sort_by_seq():
     assert timeline.get_phase_at(1000) == "B_GREEN"
 
 
-@pytest.mark.parametrize("duration_key", ["a_green_sec", "b_green_sec", "yellow_sec", "all_red_sec"])
-def test_timeline_generator_rejects_sub_millisecond_durations(duration_key):
-    with pytest.raises(ValueError):
-        TimelineGenerator.generate_timed(duration_ms=1000, **{duration_key: 0.0001})
-
-
-def test_timeline_generator_never_concurrent_green():
-    """Verify TimelineGenerator strict invariant: A_GREEN and B_GREEN NEVER overlap."""
-    timeline = TimelineGenerator.generate_timed(
-        duration_ms=60000,
-        a_green_sec=5.0,
-        b_green_sec=5.0,
-        yellow_sec=2.0,
-        all_red_sec=1.0,
-    )
-
-    # Check every 500ms across 60 seconds: strictly 6-state single-axis FSM
-    for t_ms in range(0, 60000, 500):
-        phase = timeline.get_phase_at(t_ms)
-        assert phase in ("A_GREEN", "A_YELLOW", "ALL_RED_AFTER_A", "B_GREEN", "B_YELLOW", "ALL_RED_AFTER_B")
-        # Ensure phase is a single atomic state
-        assert not (phase == "A_GREEN" and phase == "B_GREEN")
-
-
-def test_timeline_generator_asymmetric_all_red_and_zero_skip():
-    tl = TimelineGenerator.generate_timed(
-        duration_ms=73000,
-        a_green_sec=40.0,
-        b_green_sec=20.0,
-        yellow_a_sec=2.0,
-        yellow_b_sec=2.0,
-        all_red_after_a_sec=3.0,
-        all_red_after_b_sec=6.0,
-    )
-    assert [(c.at_video_ms, c.phase) for c in tl.changes] == [
+def test_fsm_schedule_asymmetric_all_red_and_zero_skip():
+    schedule = build_fsm_schedule([
+        PhaseConfig("A", green=40, yellow=2, all_red_after=3),
+        PhaseConfig("B", green=20, yellow=2, all_red_after=6),
+    ])
+    assert schedule.total_cycle_sec == 73
+    assert schedule.red_sec == {"A": 31, "B": 51}
+    assert [(s.start_ms, s.state_name) for s in schedule.steps] == [
         (0, "A_GREEN"),
         (40000, "A_YELLOW"),
         (42000, "ALL_RED_AFTER_A"),
@@ -551,38 +525,35 @@ def test_timeline_generator_asymmetric_all_red_and_zero_skip():
         (65000, "B_YELLOW"),
         (67000, "ALL_RED_AFTER_B"),
     ]
+    # Exact boundary countdowns at A_YELLOW -> ALL_RED_AFTER_A and B_YELLOW -> ALL_RED_AFTER_B
+    at_42s = schedule.evaluate_at(42000)
+    assert at_42s["phase"] == "ALL_RED_AFTER_A"
+    assert at_42s["roads"]["A"]["remaining_ms"] == 31000
+    assert at_42s["roads"]["B"]["remaining_ms"] == 3000
+    at_67s = schedule.evaluate_at(67000)
+    assert at_67s["phase"] == "ALL_RED_AFTER_B"
+    assert at_67s["roads"]["B"]["remaining_ms"] == 51000
+    assert at_67s["roads"]["A"]["remaining_ms"] == 6000
 
-    tl_zero = TimelineGenerator.generate_timed(
-        duration_ms=20000,
-        a_green_sec=5.0,
-        b_green_sec=4.0,
-        yellow_a_sec=2.0,
-        yellow_b_sec=1.0,
-        all_red_after_a_sec=0.0,
-        all_red_after_b_sec=0.0,
-    )
-    assert all("ALL_RED" not in c.phase for c in tl_zero.changes)
+    sched_zero = build_fsm_schedule([
+        {"id": "A", "green": 5, "yellow": 2, "allRedAfter": 0},
+        {"id": "B", "green": 4, "yellow": 1, "allRedAfter": 0},
+    ])
+    assert all("ALL_RED" not in s.state_name for s in sched_zero.steps)
+    with pytest.raises(ValueError):
+        validate_phases([{"id": "A", "green": 0, "yellow": 2, "allRedAfter": 0}, {"id": "B", "green": 5, "yellow": 2, "allRedAfter": 0}])
 
 
-def test_fake_serial_adapter():
-    adapter = FakeSerialAdapter()
-    assert adapter.is_connected() is True
-
-    ack = adapter.send_phase("A_GREEN", command_id=1)
-    assert ack["status"] == "ACK"
-    assert ack["phase"] == "A_GREEN"
-    assert ack["command_id"] == 1
-    assert ack["seq"] == 1
-
-    # Bad phase rejection
-    bad_ack = adapter.send_phase("INVALID_PHASE", command_id=2)
-    assert bad_ack["status"] == "REJECTED"
-
-    # Disconnected adapter
-    disconnected_adapter = FakeSerialAdapter(simulate_disconnect=True)
-    assert disconnected_adapter.is_connected() is False
-    err_ack = disconnected_adapter.send_phase("A_GREEN", command_id=3)
-    assert err_ack["status"] == "ERROR"
+def test_rule_engine_for_live_uses_ground_point_and_keeps_default_init_clean(sample_scene):
+    default_engine = RuleEngine(scene=sample_scene, timeline=None, rule_run_id="default_run")
+    live_engine = RuleEngine.for_live(scene=sample_scene, timeline=None, rule_run_id="live_run")
+    assert default_engine.rules[0].min_consecutive_frames == 3
+    assert live_engine.rules[0].min_consecutive_frames == 2
+    assert live_engine.rules[0].use_bbox_center is False
+    assert live_engine.rules[0].center_fallback is False
+    assert live_engine.rules[1].use_bbox_center is False
+    assert live_engine.rules[1].center_fallback is False
+    assert live_engine.rules[2].require_same_road_destination is True
 
 
 def test_rule_engine_prunes_stale_track_history(sample_scene):
@@ -613,36 +584,6 @@ def test_red_light_ignores_backward_timestamp(sample_scene, sample_timeline):
     )
     assert rule.evaluate(f1.tracks[0], f1, sample_scene, sample_timeline) is None
     assert rule.evaluate(f2.tracks[0], f2, sample_scene, sample_timeline) is None
-
-
-def test_pyserial_adapter_rejects_error_response(monkeypatch):
-    import sys
-    from types import SimpleNamespace
-    from src.traffic_monitor.traffic_rules.signal_controller import PySerialAdapter
-
-    class FakePort:
-        is_open = True
-
-        def reset_input_buffer(self):
-            pass
-
-        def write(self, _data):
-            pass
-
-        def readline(self):
-            return b"ERROR invalid_command\n"
-
-        def close(self):
-            self.is_open = False
-
-    monkeypatch.setitem(sys.modules, "serial", SimpleNamespace(Serial=lambda *a, **kw: FakePort()))
-    monkeypatch.setattr("src.traffic_monitor.traffic_rules.signal_controller.time.sleep", lambda _: None)
-    adapter = PySerialAdapter(port="COM3")
-    res = adapter.send_phase("A_GREEN", command_id=7)
-    assert res["status"] == "ERROR"
-    assert "ERROR invalid_command" in res["error"]
-    adapter.close()
-    assert adapter.is_connected() is False
 
 
 def test_wrong_way_detects_uturn_and_ignores_brief_reverse(sample_scene):
