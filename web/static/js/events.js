@@ -77,6 +77,14 @@ function violationTimeLabel(event) {
   return "Chưa có ngày giờ";
 }
 
+function violationReasonLabel(event) {
+  const reason = event.reason || "Phát hiện vi phạm quy chuẩn giao thông ngã tư.";
+  if (event.signal_source === "web_signal_mp4") {
+    return reason.replace(/ \(ca thử theo đèn web\)$/, "");
+  }
+  return reason;
+}
+
 if (typeof window !== "undefined") {
   window.violationRuleLabel = violationRuleLabel;
 }
@@ -317,7 +325,7 @@ class ViolationEventsManager {
     }
 
     if (this.reasonEl) {
-      this.reasonEl.textContent = ev.reason || "Phát hiện vi phạm quy chuẩn giao thông ngã tư.";
+      this.reasonEl.textContent = violationReasonLabel(ev);
     }
   }
 
@@ -374,7 +382,7 @@ class ViolationEventsManager {
     if (details) {
       details.innerHTML = "";
       const reason = document.createElement("span");
-      reason.textContent = ev.reason || "Phát hiện vi phạm quy chuẩn giao thông ngã tư.";
+      reason.textContent = violationReasonLabel(ev);
 
       const vehicle = document.createElement("span");
       vehicle.textContent = ` | Loại xe: ${ev.vehicle_type || "Ô tô"}`;

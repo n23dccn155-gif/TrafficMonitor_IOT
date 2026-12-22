@@ -107,7 +107,7 @@ Giao diện chạy theo 3 bước:
 
 1. **Chọn nguồn** — tải file MP4 lên / chọn video trong `data/raw/`, hoặc nhập URL DroidCam live (`http://<IP>:4747/video`).
 2. **Vẽ quy ước tĩnh** — trên một frame chụp, vẽ *vùng Đường A*, *tim Đường A*, *Stop A1*, *Stop A2* và tương tự cho Đường B. Editor tự chia làn, suy ra chiều xe và tạo vùng giữa ngã tư.
-3. **Giám sát tự động** — bấm **Lưu và Chạy** ở bước vẽ. MP4 phát và nhận diện cùng lúc. Chọn tự động hoặc bấm màu đèn thủ công trên bảng đèn để thử vượt đỏ. Khi xe cắt vạch lúc tuyến của xe đang đỏ trên web, hệ thống có thể ghi cảnh báo **ca thử theo đèn web**. Với DroidCam, cùng bảng đèn dùng lịch của phiên camera trực tiếp. Mỗi cảnh báo có ảnh toàn cảnh và ảnh cắt xe để duyệt.
+3. **Giám sát tự động** — bấm **Lưu và Chạy** ở bước vẽ. MP4 phát và nhận diện cùng lúc. Chọn tự động hoặc bấm màu đèn thủ công trên bảng đèn để thử vượt đỏ. Khi xe cắt vạch lúc tuyến của xe đang đỏ trên web, hệ thống có thể ghi cảnh báo **Vượt Đèn Đỏ** và lưu nguồn pha đèn trong dữ liệu. Với DroidCam, cùng bảng đèn dùng lịch của phiên camera trực tiếp. Mỗi cảnh báo có ảnh toàn cảnh và ảnh cắt xe để duyệt.
 
 YOLOv8n phát hiện tốt hơn với xe thật. Xe mô hình nhỏ có thể không được nhận ra dù camera và web chạy đúng; cần thử trên clip sa bàn và huấn luyện model với ảnh xe mô hình nếu muốn đánh giá vi phạm đáng tin cậy.
 

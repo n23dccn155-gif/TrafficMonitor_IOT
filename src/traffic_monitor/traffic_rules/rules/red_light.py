@@ -97,8 +97,6 @@ class RedLightRule(BaseRule):
             f"Xe ID {observation.track_id} ({observation.vehicle_type}) cắt qua vạch dừng {stop_line_id} "
             f"của Tuyến {signal_group} khi tín hiệu đang {phase} tại mốc {crossing_ms}ms"
         )
-        if timeline.mode == "web_signal_mp4":
-            reason += " (ca thử theo đèn web)"
         return ViolationEvent(
             event_id=event_id,
             tracking_run_id=self.rule_run_id,

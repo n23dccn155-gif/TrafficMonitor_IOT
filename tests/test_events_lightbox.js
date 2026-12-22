@@ -139,6 +139,15 @@ async function main() {
   assert.equal(event.review_status, "dismissed");
   assert.equal(syncedPlayers.at(-1), manager.events);
 
+  const legacyReason = "Xe cắt qua vạch dừng";
+  event.reason = `${legacyReason} (ca thử theo đèn web)`;
+  event.signal_source = "web_signal_mp4";
+  manager.displayViolationInCard(event);
+  manager.openLightbox();
+  assert.equal(document.getElementById("latestReason").textContent, legacyReason);
+  assert.equal(details.children[0].textContent, legacyReason);
+  assert.equal(event.signal_source, "web_signal_mp4");
+
   // Missing image hides <img> and omits download link instead of setting href="".
   manager.events = [{
     event_id: "ev_no_img",

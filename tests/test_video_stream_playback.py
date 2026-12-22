@@ -253,7 +253,7 @@ def test_mp4_crossing_is_scored_against_web_signal(tmp_path, phase, expected_red
                 event = events.get()
                 assert event.signal_source == "web_signal_mp4"
                 assert 200 <= event.event_timestamp_ms <= 500
-                assert "ca thử theo đèn web" in event.reason
+                assert "ca thử theo đèn web" not in event.reason
             arduino_cmd.assert_not_called()
     finally:
         manager.stop()
