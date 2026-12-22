@@ -1,7 +1,7 @@
 # TrafficMonitor IoT
 
 Hệ thống giám sát vi phạm giao thông thông minh từ camera cố định phục vụ đồ án IoT.  
-Tích hợp: **Xử lý video AI (YOLO/ByteTrack/MOG2) ➔ Django Web giám sát ➔ Canvas Editor quy ước tĩnh ➔ Bộ quy tắc vi phạm (Rule Engine) ➔ Tín hiệu đèn ngã tư ➔ Trích xuất ảnh bằng chứng (toàn cảnh + crop) ➔ Phê duyệt vi phạm**.
+Web Django dùng YOLOv8n và bộ theo dõi để nhận diện xe từ video MP4 hoặc DroidCam. Người dùng vẽ quy ước đường, theo dõi pha đèn, xem ảnh bằng chứng và duyệt cảnh báo.
 
 ---
 
@@ -13,9 +13,7 @@ TrafficMonitor_IoT/
 ├── requirements.txt                   # Phụ thuộc thị giác máy tính & AI
 ├── requirements-web.txt               # Phụ thuộc Django Web & PySerial
 ├── pytest.ini                         # Cấu hình kiểm thử tự động
-├── menu.py                            # Menu CLI tương tác trực tiếp
 ├── run_web.bat                        # Khởi chạy Web giám sát
-├── run_menu.bat                       # Khởi chạy menu console OpenCV
 ├── arduino/
 │   └── traffic_signal/traffic_signal.ino   # Firmware đèn sa bàn (Arduino Uno)
 ├── docs/
@@ -25,18 +23,18 @@ TrafficMonitor_IoT/
 │   └── *.md                           # Kế hoạch, hướng dẫn và báo cáo
 ├── web/                               # Dự án Django
 │   ├── traffic_web/                   # Cấu hình project (settings, urls)
-│   ├── monitor/                       # App: models, views, REST APIs
-│   │   └── services/                  # Video Range 206, Evidence, Job, DroidCam
-│   ├── templates/dashboard.html       # Màn hình giám sát, hai cột 68/32
-│   └── static/                        # CSS dark mode, JS player/editor/signal
+│   ├── monitor/                       # Mô hình SQLite và API Django
+│   │   └── services/                  # DroidCam, MP4, nhận diện, Uno và ảnh cảnh báo
+│   ├── templates/dashboard.html       # Màn hình giám sát
+│   └── static/                        # Giao diện, canvas và bộ đếm đèn
 ├── src/traffic_monitor/
-│   ├── techgar_motion/                # Motion tracker + descriptor + occlusion
+│   ├── track_stabilizer.py            # Giữ ID và làm mượt vị trí theo dõi
 │   └── traffic_rules/                 # Module Python thuần Rule Engine
 │       ├── geometry.py                # Điểm trong đa giác, cắt vạch, vector góc
 │       ├── rules/                     # Ngược chiều, Lấn phân cách, Vượt đèn đỏ
 │       ├── engine.py                  # Bộ phối hợp & khóa 1 event / lượt đi
-│       └── signal_controller.py       # Tín hiệu đèn, fake serial & PySerial
-└── tests/                             # 109 bài test Python + 10 kịch bản JS
+│       └── signal_controller.py       # Lập lịch và tính thời lượng pha đèn
+└── tests/                             # Kiểm thử Python và JavaScript
 ```
 
 ---
@@ -44,7 +42,7 @@ TrafficMonitor_IoT/
 ## 2. Yêu cầu
 
 - Windows 10/11, Python **3.12 hoặc 3.13** 64-bit.
-- Internet khi dùng model lần đầu (tự tải `yolov8n.pt`, `yolo11s.pt` vào `weights/`).
+- Internet khi dùng model lần đầu nếu chưa có `weights/yolov8n.pt`.
 - Nếu xử lý MP4, cần tự cung cấp `vd3.mp4` (hoặc `vd1.mp4`, `vd2.mp4`) vì video mẫu **không nằm trong repo**. Chế độ DroidCam không cần video mẫu.
 - Arduino Uno R3 + cáp USB — *tùy chọn*, chỉ cần khi muốn điều khiển đèn sa bàn thật.
 
@@ -85,7 +83,7 @@ Khởi tạo cơ sở dữ liệu:
 .\.venv\Scripts\python.exe -m pytest tests/ -v
 ```
 
-Nếu đã chép `vd3.mp4`: **109 passed**. Nếu chỉ dùng camera trực tiếp và chưa có video mẫu: **108 passed, 1 skipped**.
+Các phép kiểm thử cần `vd3.mp4` sẽ báo bỏ qua nếu máy chưa có clip.
 
 Kiểm thử giao diện (Node.js, không cần cài thêm gói):
 
@@ -109,21 +107,11 @@ Giao diện chạy theo 3 bước:
 
 1. **Chọn nguồn** — tải file MP4 lên / chọn video trong `data/raw/`, hoặc nhập URL DroidCam live (`http://<IP>:4747/video`).
 2. **Vẽ quy ước tĩnh** — trên một frame chụp, vẽ *vùng Đường A*, *tim Đường A*, *Stop A1*, *Stop A2* và tương tự cho Đường B. Editor tự chia làn, suy ra chiều xe và tạo vùng giữa ngã tư.
-3. **Giám sát tự động** — bấm **Lưu và Chạy** ở bước vẽ. Với MP4 mẫu, web chạy nhận diện, phát video kèm box/ID và có thể quét lỗi sai chiều/lấn làn; không chấm vượt đèn đỏ vì video không có lịch sử pha đèn đồng bộ. Nút **Quét Vi Phạm** dùng để quét lại. Với DroidCam, web nhận diện trực tiếp và dùng pha đèn hiện tại để xét vượt đèn đỏ. Bảng đèn nằm bên phải; danh sách vi phạm có ảnh toàn cảnh và ảnh crop để duyệt.
-
-Web ưu tiên bản nhận diện **YOLOv8n** hoàn chỉnh cho MP4. Bản MOG2 cũ vẫn chọn được để so sánh chuyển động, nhưng nhãn xe của MOG2 là `unknown` vì nó không phân loại ô tô/xe máy.
+3. **Giám sát tự động** — bấm **Lưu và Chạy** ở bước vẽ. MP4 phát và nhận diện cùng lúc. Bạn có thể tạm dừng, phát lại, kéo thanh thời gian hoặc bấm một cảnh báo để về đoạn tương ứng. MP4 xét ngược chiều và lấn vạch. Với DroidCam, web dùng lịch pha của phiên trực tiếp để xét thêm vượt đèn đỏ. Mỗi cảnh báo có ảnh toàn cảnh và ảnh cắt xe để duyệt.
 
 YOLOv8n phát hiện tốt hơn với xe thật. Xe mô hình nhỏ có thể không được nhận ra dù camera và web chạy đúng; cần thử trên clip sa bàn và huấn luyện model với ảnh xe mô hình nếu muốn đánh giá vi phạm đáng tin cậy.
 
-### 5.2. Menu console OpenCV
-
-```powershell
-.\.venv\Scripts\python.exe menu.py
-```
-
-hoặc nhấp đúp **`run_menu.bat`**. Chọn nguồn (video file hoặc DroidCam) → chọn thuật toán (YOLO11s chia ô / MOG2 + Kalman / YOLOv8n + ByteTrack) → chọn preset tốc độ → mở cửa sổ OpenCV trực tiếp.
-
-### 5.3. Kết nối Arduino Uno (tùy chọn)
+### 5.2. Kết nối Arduino Uno (tùy chọn)
 
 Chi tiết đầy đủ xem [`docs/ARDUINO_UNO_WEB_CONTROL.md`](docs/ARDUINO_UNO_WEB_CONTROL.md). Tóm tắt:
 
@@ -154,7 +142,7 @@ Các file nặng hoặc sinh ra lúc chạy bị `.gitignore`, không đẩy lê
 |---|---|---|
 | `data/raw/`, `data/derived/` | Video mẫu MP4 | Hàng trăm MB |
 | `outputs/` | Kết quả chạy, ảnh chứng cứ, media | Sinh ra lúc chạy |
-| `weights/` | `yolov8n.pt`, `yolo11s.pt` | Tự tải lại được |
+| `weights/` | `yolov8n.pt` | Tự tải lại được |
 | `db.sqlite3` | Cơ sở dữ liệu SQLite | Máy nào tự `migrate` |
 | `.venv/`, `__pycache__/`, `.pytest_cache/` | Môi trường & cache | Máy nào tự tạo |
 
@@ -162,10 +150,15 @@ Các file nặng hoặc sinh ra lúc chạy bị `.gitignore`, không đẩy lê
 
 ## 8. Luồng vận hành chi tiết trên Web
 
-1. **Phát video và phủ box/ID** — chọn hoặc tải MP4, vẽ quy ước đường rồi bấm **Lưu và Chạy**. Web tự chạy YOLOv8n + ByteTrack, nạp box/ID và quỹ đạo lên canvas; có thể tua video nhờ HTTP Range 206.
+1. **Phát video và phủ box/ID** — MP4 và DroidCam đều dùng luồng MJPEG cùng canvas để hiển thị box, ID và quỹ đạo. Thanh tua MP4 gửi lệnh cho máy chủ qua `/api/live/playback/`.
 
 2. **Canvas Editor** — vẽ quy ước đường trên frame chụp; phần vẽ là quy ước để xét luật, không huấn luyện AI. Box YOLO không có ID chỉ dùng kiểm tra, không dùng chấm vi phạm; chỉ xe có ID ByteTrack và độ tin cậy đủ cao mới vào bộ quy tắc.
 
-3. **Bảng đèn tín hiệu** — Đường A và Đường B hiển thị trạng thái; hệ thống không cho cả hai cùng xanh. Chuyển tab **Thủ công** để bấm đèn hoặc nút **Cả hai vàng**: hai đèn vàng nhấp nháy, YOLO vẫn nhận diện nhưng tạm ngưng xử lý vi phạm. Tab **Tự động** cho phép đặt thời gian xanh/vàng. Đèn chạy độc lập khi xem MP4 mẫu; chỉ pha đèn đồng bộ với camera trực tiếp được dùng để chấm vượt đèn đỏ.
+3. **Bảng đèn tín hiệu** — Tab **Tự động** có sáu thời lượng: xanh A, vàng A, đỏ chung sau A, xanh B, vàng B và đỏ chung sau B. Chu kỳ là tổng sáu giá trị. Thời gian đỏ của từng tuyến bằng chu kỳ trừ xanh và vàng của tuyến đó. Đèn chạy độc lập khi xem MP4. Trong phiên camera trực tiếp, chế độ **Cả hai vàng** tạm dừng xét luật trong khi YOLO tiếp tục theo dõi xe.
 
-4. **Chấm vi phạm & bằng chứng** — mỗi xe chỉ phát đúng **1 event cho mỗi loại lỗi** trong một lượt đi; tự trích 1 ảnh toàn cảnh (bbox đỏ + nhãn ID) và 1 ảnh crop; bấm event để tua video về mốc vi phạm; người giám sát chuyển trạng thái duyệt.
+4. **Cảnh báo và bằng chứng** — web lưu thời điểm phát hiện theo đồng hồ máy chủ, mốc trong phiên hoặc MP4, ảnh toàn cảnh và ảnh cắt xe. Mốc MP4 dùng khi bấm xem lại. Danh sách và đồng hồ góc màn hình hiển thị giờ Việt Nam.
+
+## 9. Tài liệu và thực nghiệm cũ
+
+- [API đang dùng](docs/WEB_API_CONTRACT.md) và [đấu nối, điều khiển Uno](docs/ARDUINO_UNO_WEB_CONTROL.md).
+- Các báo cáo `docs/P0_VD*_REPORT.md` mô tả những lượt thử trước đây với TechGAR, MOG2 và các script xử lý nền. [Commit `4d42ec5` trước khi dọn](https://github.com/n23dccn155-gif/TrafficMonitor_IOT/tree/4d42ec597252f156320f72aaea67fb06f345961a) còn chứa nhóm script đó. Để tái lập số liệu cụ thể, đối chiếu thêm phiên bản, clip và cấu hình đã ghi trong từng phép thử.

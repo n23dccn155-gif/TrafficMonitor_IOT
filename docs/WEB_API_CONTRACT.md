@@ -1,282 +1,81 @@
-# WEB API CONTRACT & DATA SCHEMA (HỢP ĐỒNG API VÀ DỮ LIỆU)
+# API và dữ liệu TrafficMonitor IoT
 
-> Ngày chốt: 14/11/2026  
-> Trạng thái: **ĐÃ CHỐT BỞI LEAD** — Áp dụng chung cho Subagent A, Subagent B, Subagent C và Lead tích hợp.  
-> Không tự ý sửa đổi endpoint hoặc schema nếu không có sự thống nhất chung.
+Tài liệu này mô tả các endpoint đang dùng trên Hiep21. Django phát cả video MP4 và DroidCam qua cùng luồng giám sát. Cấu hình cảnh xác định vùng làn, chiều xe, tim đường, vạch dừng và vùng ngã tư.
 
----
+## Chọn nguồn và cấu hình cảnh
 
-## 1. Phân chia phạm vi và nguyên tắc cốt lõi
+| Endpoint | Kết quả hoặc dữ liệu gửi |
+|---|---|
+| `GET /api/time/` | Trả về `server_time_ms` theo Unix epoch. Web dùng để đồng bộ đồng hồ giờ Việt Nam. |
+| `GET /api/videos/` | Danh sách MP4 và metadata trong `data/raw/`. |
+| `POST /api/videos/upload/` | Multipart với trường `file`. Nếu tên trùng video đang mở, API trả `409`. |
+| `GET /api/videos/<filename>/snapshot/?at_ms=0` | Khung JPEG ở vị trí trong clip để vẽ quy ước. |
+| `GET /api/videos/<filename>/stream/` | Đọc trực tiếp tệp MP4, hỗ trợ HTTP Range `206` cho ứng dụng cần dùng API này. Dashboard giám sát dùng luồng bên dưới. |
+| `GET /api/scene-configs/?source_id=<nguồn>` | Danh sách các phiên bản quy ước, gồm mẫu dự phòng khi có thể áp dụng. |
+| `POST /api/scene-configs/` | Lưu JSON quy ước đường, trả cấu hình kèm `scene_id` và `version`. |
+| `POST /api/scene-configs/auto-detect/` | JSON chứa `corners` gồm bốn điểm ngoài sa bàn và ảnh `image_data_url` hoặc `source_id` kèm mốc `at_ms` của MP4. |
 
-1. **Subagent A — Backend Django, Video streaming, Job tracking & Evidence Service:**
-   - Sở hữu: `manage.py`, `requirements-web.txt`, `web/traffic_web/**`, `web/monitor/models.py`, `web/monitor/migrations/**`, `web/monitor/views.py`, `web/monitor/services/**`, `web/monitor/management/commands/**`.
-   - Cung cấp HTTP Range streaming cho video MP4 trong `data/raw/` (an toàn path traversal).
-   - Cung cấp dịch vụ chụp ảnh chứng cứ: lưu 1 ảnh toàn cảnh vẽ box vi phạm + 1 ảnh crop xe đúng mốc `event_timestamp_ms`.
-   - Quản lý tracking jobs (chạy CLI không `--show`, mapping đúng `--output` / `--output-dir`, trạng thái `QUEUED/RUNNING/DONE/FAILED`, 1 job CPU tại 1 thời điểm).
-   - Cung cấp REST API phục vụ UI và Rule Engine.
+Với cấu hình cảnh, `source_id` là tên file MP4 hoặc `live` cho camera. Tọa độ tính theo pixel của ảnh có kích thước `reference_size` theo thứ tự rộng, cao. Xem [mẫu quy ước](../web/fixtures/sample_scene_config.json) để biết cấu trúc `roads`, `direction_regions`, `center_boundary`, `stop_lines` và `intersection_polygon`.
 
-2. **Subagent B — Frontend UI, Canvas Video Player, Road Convention Editor:**
-   - Sở hữu: `web/templates/**`, `web/static/**`, fixtures giao diện trong `web/fixtures/`.
-   - Bố cục 75/25: Màn hình video lớn (HTML5 video phát MP4 gốc + Canvas overlay vẽ box/ID/quỹ đạo lấy từ API theo `video_timestamp_ms`).
-   - Editor quy ước tĩnh trên frame chụp: vẽ đường A (chiều A1, A2, phân cách, stop_line), đường B (chiều B1, B2, phân cách, stop_line), vùng giao cắt `intersection_polygon`.
-   - Panel đèn: Manual ("Cho A đi", "Cho B đi", "Cả hai đỏ") & Timed; **tuyệt đối không bao giờ cho A và B cùng xanh**.
-   - Trang duyệt vi phạm: bảng sự kiện, tua video đến đúng giây vi phạm, hiển thị ảnh toàn cảnh + ảnh crop, đổi `review_status` (`pending`, `confirmed`, `dismissed`).
+## Giám sát và phát lại
 
-3. **Subagent C — Pure Python Rule Engine & Signal Controller:**
-   - Sở hữu: `src/traffic_monitor/traffic_rules/**`, `tests/traffic_rules/**`, fixtures rule trong `tests/traffic_rules/fixtures/`.
-   - Hoàn toàn độc lập Django, chạy được qua CLI / unit test độc lập.
-   - 3 Rule:
-     - `wrong_way`: Đi ngược chiều quy định của vùng `direction_region` (xét quỹ đạo điểm tiếp xúc mặt đường qua nhiều frame quan sát).
-     - `lane_encroachment`: Lấn qua đường phân cách `center_boundary` giữa hai chiều của cùng một đường ngoài vùng giao cắt, duy trì đủ dải đệm & số frame.
-     - `red_light`: Cắt vạch dừng `stop_line` của hướng xe tương ứng khi nhóm đèn đang đỏ (hoặc pha không phải Green).
-   - **Nguyên tắc kích hoạt 1 lần:** Trạng thái lưu theo `(segment_id, track_id, rule_type)`. Chỉ phát event khi chuyển từ chưa vi phạm sang xác nhận; các frame tiếp theo của xe trong lượt đi đó KHÔNG phát thêm event.
-   - `SignalController` interface + fake serial ACK + adapter `pyserial`.
+| Endpoint | Kết quả hoặc dữ liệu gửi |
+|---|---|
+| `POST /api/live/connect/` | JSON chứa `url`, ví dụ `http://192.168.1.20:4747/video`. Có thể dùng `mock://droidcam` để thử giao diện. |
+| `GET /api/live/status/` | Trạng thái kết nối DroidCam và tuổi khung hình. |
+| `GET /api/live/preview/` | Khung JPEG mới nhất từ nguồn đang dùng. |
+| `GET /api/live/stream/` | Luồng MJPEG cho màn hình giám sát. |
+| `POST /api/live/processing/` | Bắt đầu phiên và trả `202`. MP4 gửi `source_type: "mp4"`, `source_id` và `scene_config_id`. DroidCam gửi `source_type: "live"`, `scene_config_id` và `signal`. |
+| `GET /api/live/processing/` | Trạng thái phiên, `run_id`, dữ liệu nhận diện gần nhất, trạng thái model và `playback` nếu là MP4. |
+| `DELETE /api/live/processing/` | Dừng phiên và đóng nguồn MP4 đang mở nếu có. |
+| `POST /api/live/playback/` | JSON có `action` là `pause`, `resume`, `toggle_pause`, `restart` hoặc `seek`. Với `seek`, thêm `position_ms` tính từ đầu clip. Trả về `playback` với `current_ms`, `duration_ms`, `paused`, `ended` và `seek_epoch`. |
+| `POST /api/live/phase/` | Cập nhật lịch đèn của phiên camera trực tiếp. Body là cấu hình `signal` bên dưới. |
 
----
+Ví dụ bắt đầu MP4 sau khi lưu quy ước:
 
-## 2. Chuẩn dữ liệu (Data Schemas)
-
-### 2.1. `TrackFrame` (Lưu & Trả về theo frame)
-Mỗi dòng trong `tracks.jsonl` hoặc query API:
 ```json
 {
-  "camera_id": "CAM_01",
-  "segment_id": "seg0",
-  "frame_index": 120,
-  "video_timestamp_ms": 4000,
-  "processing_size": [1280, 606],
-  "tracks": [
-    {
-      "track_id": 5,
-      "vehicle_type": "motorcycle",
-      "class_confidence": 0.82,
-      "bbox_xyxy": [564, 377, 604, 428],
-      "ground_point_xy": [584, 428],
-      "trajectory_xy": [[570, 390], [584, 428]],
-      "track_quality": "confirmed",
-      "observation_kind": "detection"
-    }
-  ]
-}
-```
-
-### 2.2. `SceneConfig` (Quy ước tĩnh ngã tư)
-Tọa độ điểm tính theo pixel của ảnh tham chiếu `reference_size` `[width, height]`:
-```json
-{
-  "scene_id": "scene_vd3_v1",
-  "version": 1,
+  "source_type": "mp4",
   "source_id": "vd3.mp4",
-  "reference_frame_ms": 0,
-  "reference_size": [1912, 906],
-  "roads": {
-    "A": {
-      "name": "Đường A (Trục dọc)",
-      "signal_group": "A",
-      "center_boundary": [[950, 100], [960, 850]],
-      "direction_regions": [
-        {
-          "id": "A1",
-          "name": "A1 (Từ trên xuống)",
-          "polygon": [[800, 100], [950, 100], [960, 850], [800, 850]],
-          "allowed_direction": [0, 1]
-        },
-        {
-          "id": "A2",
-          "name": "A2 (Từ dưới lên)",
-          "polygon": [[950, 100], [1100, 100], [1120, 850], [960, 850]],
-          "allowed_direction": [0, -1]
-        }
-      ],
-      "stop_lines": [
-        {
-          "id": "stop_A1",
-          "direction_region_id": "A1",
-          "line": [[800, 300], [950, 300]]
-        },
-        {
-          "id": "stop_A2",
-          "direction_region_id": "A2",
-          "line": [[955, 600], [1110, 600]]
-        }
-      ]
-    },
-    "B": {
-      "name": "Đường B (Trục ngang)",
-      "signal_group": "B",
-      "center_boundary": [[100, 450], [1800, 460]],
-      "direction_regions": [
-        {
-          "id": "B1",
-          "name": "B1 (Từ trái sang phải)",
-          "polygon": [[100, 450], [1800, 460], [1800, 600], [100, 600]],
-          "allowed_direction": [1, 0]
-        },
-        {
-          "id": "B2",
-          "name": "B2 (Từ phải sang trái)",
-          "polygon": [[100, 300], [1800, 300], [1800, 450], [100, 450]],
-          "allowed_direction": [-1, 0]
-        }
-      ],
-      "stop_lines": [
-        {
-          "id": "stop_B1",
-          "direction_region_id": "B1",
-          "line": [[700, 455], [700, 600]]
-        },
-        {
-          "id": "stop_B2",
-          "direction_region_id": "B2",
-          "line": [[1200, 300], [1200, 445]]
-        }
-      ]
-    }
-  },
-  "intersection_polygon": [[700, 300], [1200, 300], [1200, 600], [700, 600]]
+  "scene_config_id": "scene_vd3_v1"
 }
 ```
 
-### 2.3. `SignalTimeline` & Pha đèn
-Các pha hợp lệ:
-- `A_GREEN`: Tuyến A Xanh, Tuyến B Đỏ
-- `A_YELLOW`: Tuyến A Vàng, Tuyến B Đỏ
-- `ALL_RED`: Tuyến A Đỏ, Tuyến B Đỏ (pha chuyển tiếp an toàn)
-- `B_GREEN`: Tuyến A Đỏ, Tuyến B Xanh
-- `B_YELLOW`: Tuyến A Đỏ, Tuyến B Vàng
-- Tuyệt đối cấm pha `A_GREEN` và `B_GREEN` đồng thời.
+`frame` trong trạng thái phiên có `segment_id`, `frame_index`, `video_timestamp_ms`, `processing_size`, `tracks` và `yolo_detections`. Mỗi track có ID, khung bao, điểm đại diện trên mặt đường và các điểm quỹ đạo. Khi tua MP4, trình theo dõi bắt đầu đoạn mới. Đèn trên dashboard có lịch riêng khi xem MP4. Bộ xét luật của phiên MP4 dùng pha `UNKNOWN` và xét các lỗi ngược chiều, lấn vạch.
 
-Cấu trúc `SignalTimeline`:
+## Tín hiệu giao thông và Uno
+
+Cấu hình `signal` tự động của phiên camera có dạng:
+
 ```json
 {
-  "timeline_id": "timeline_vd3_v1",
-  "version": 1,
-  "video_id": "vd3.mp4",
-  "mode": "simulation",
-  "changes": [
-    {"at_video_ms": 0, "phase": "A_GREEN", "source": "simulation", "seq": 1},
-    {"at_video_ms": 10000, "phase": "A_YELLOW", "source": "simulation", "seq": 2},
-    {"at_video_ms": 13000, "phase": "ALL_RED", "source": "simulation", "seq": 3},
-    {"at_video_ms": 15000, "phase": "B_GREEN", "source": "simulation", "seq": 4},
-    {"at_video_ms": 25000, "phase": "B_YELLOW", "source": "simulation", "seq": 5},
-    {"at_video_ms": 28000, "phase": "ALL_RED", "source": "simulation", "seq": 6}
-  ]
+  "mode": "timed",
+  "apply_mode": "restart",
+  "green_a": 25,
+  "yellow_a": 3,
+  "all_red_after_a": 2,
+  "green_b": 29,
+  "yellow_b": 3,
+  "all_red_after_b": 2
 }
 ```
 
-### 2.4. `ViolationEvent` (`events.jsonl`)
-**Quy tắc sinh `event_id` ổn định & chống trùng:**  
-`event_id = f"{rule_run_id}_{segment_id}_{track_id}_{rule_type}"`
-```json
-{
-  "event_id": "run20261105_seg0_trk17_red_light",
-  "tracking_run_id": "run_20261105_093319_774",
-  "rule_run_id": "rule_run_001",
-  "segment_id": "seg0",
-  "rule_type": "red_light",
-  "track_id": 17,
-  "vehicle_type": "motorcycle",
-  "event_timestamp_ms": 12000,
-  "bbox_xyxy": [479, 240, 498, 264],
-  "scene_config_version": 1,
-  "signal_source": "simulation",
-  "reason": "Xe ID 17 cắt vạch stop_A1 khi nhóm đèn A đang ĐỎ tại mốc 12000 ms",
-  "full_image_path": "/media/evidence/run20261105_seg0_trk17_red_light_full.jpg",
-  "crop_image_path": "/media/evidence/run20261105_seg0_trk17_red_light_crop.jpg",
-  "review_status": "pending"
-}
-```
+Có thể gửi mảng `phases` gồm đúng hai phần tử theo thứ tự A, B. Mỗi phần tử có `id`, `green`, `yellow` và `allRedAfter`. `apply_mode` nhận `restart`, `immediate` hoặc `next_cycle`. Chế độ thủ công gửi `mode: "manual"` và `phase` là `A_GREEN`, `A_YELLOW`, `B_GREEN`, `B_YELLOW` hoặc `ALL_YELLOW`.
 
----
+Chu kỳ tự động đi từ A xanh, A vàng, đỏ chung sau A, B xanh, B vàng, đỏ chung sau B rồi về A xanh. Hai khoảng đỏ chung độc lập và có thể bằng 0. Chu kỳ là tổng sáu thời lượng. Tổng thời gian đỏ của từng tuyến bằng chu kỳ trừ thời lượng xanh và vàng của tuyến đó. Ví dụ trên cho chu kỳ 64 giây, đỏ A 36 giây, đỏ B 32 giây.
 
-## 3. Danh sách REST Endpoints
+`GET /api/arduino/signal/` trả trạng thái Uno hoặc danh sách cổng. `POST /api/arduino/signal/` hỗ trợ `connect` với `port`, `disconnect`, `auto` với sáu thời lượng và `manual` với `phase`. Khi phiên camera đang xét luật, web cập nhật pha ở `/api/live/phase/`, Django gửi từng pha sang Uno qua USB nếu đã kết nối. Xem [đấu nối Uno](ARDUINO_UNO_WEB_CONTROL.md).
 
-### 3.1. Quản lý Video
-- `GET /api/videos/`
-  - Trả về danh sách file `.mp4` trong `data/raw/` kèm metadata (tên, size_bytes, duration_ms, fps, width, height).
-- `POST /api/videos/upload/`
-  - Upload file MP4 mới vào `data/raw/`, xác thực định dạng và đuôi mở rộng, không cho phép ghi đè đường dẫn ngoài `data/raw/`.
-- `GET /media/videos/<str:filename>` hoặc `GET /api/videos/<str:filename>/stream/`
-  - Phát video hỗ trợ **HTTP 206 Partial Content (HTTP Range Requests)** để trình duyệt tua đến giây bất kỳ.
-- `GET /api/videos/<str:filename>/snapshot/?at_ms=<int>`
-  - Trích xuất 1 frame tĩnh JPEG tại mốc `at_ms` để mở Canvas Editor cấu hình ngã tư.
+## Cảnh báo và ảnh bằng chứng
 
-### 3.2. Quản lý Tracking Jobs
-- `POST /api/tracking/jobs/`
-  - Body:
-    ```json
-    {
-      "source": "vd3.mp4",
-      "algorithm": "3",
-      "width": 1280,
-      "tile_imgsz": 640
-    }
-    ```
-  - Khởi chạy subprocess CLI (`yolo_camera.py`, `motion_camera.py`, hoặc `tiled_yolo11_camera.py`) KHÔNG CÓ `--show`, ánh xạ `--output` hoặc `--output-dir` tương ứng.
-  - Trả về: `{"job_id": "...", "status": "QUEUED"}`.
-- `GET /api/tracking/jobs/<str:job_id>/`
-  - Trả về trạng thái job: `QUEUED`, `RUNNING`, `DONE`, `FAILED`, log gần nhất, lỗi nếu có.
-- `GET /api/tracking/runs/<str:run_id>/tracks/`
-  - Query parameters: `?from_ms=<int>&to_ms=<int>`
-  - Trả về danh sách `TrackFrame` trong cửa sổ thời gian phát (ví dụ 3-5 giây quanh vị trí video hiện tại) để Canvas vẽ overlay, không nạp toàn bộ file 10MB vào RAM trình duyệt.
+- `GET /api/events/` lọc bằng `run_id`, `rule_type`, `review_status`, `limit`. Kết quả gồm `events` và `total`.
+- `PATCH /api/events/<event_id>/review/` nhận JSON có `review_status` là `confirmed`, `dismissed` hoặc `pending`, và `review_note` nếu cần. API cũng nhận `POST`.
+- `GET /media/evidence/<filename>` trả ảnh JPEG toàn cảnh hoặc ảnh cắt xe.
 
-### 3.3. Cấu hình Cảnh (SceneConfig)
-- `GET /api/scene-configs/?source_id=<filename>`
-  - Lấy danh sách các phiên bản cấu hình của video/nguồn.
-- `POST /api/scene-configs/`
-  - Lưu phiên bản `SceneConfig` mới. Backend kiểm tra tính hợp lệ hình học (polygon đủ đỉnh, ranh giới đủ 2 đầu, vector hướng khác 0) trước khi cấp `version`.
-- `GET /api/scene-configs/<str:scene_id>/`
-  - Lấy chi tiết `SceneConfig`.
+`detected_at` là thời điểm hệ thống phát hiện theo giờ máy chủ. `created_at` là lúc SQLite ghi dòng dữ liệu. `event_timestamp_ms` là mốc tìm lại trong MP4 hoặc phiên camera, tính từ đầu phiên hoặc clip. Bản ghi trước khi thêm trường `detected_at` có giá trị null. Ảnh nằm trong `outputs/media/evidence/`, database giữ thông tin cảnh báo và đường dẫn ảnh.
 
-### 3.4. Quản lý Pha Đèn (SignalTimeline)
-- `GET /api/signal-timelines/?video_id=<filename>`
-  - Lấy danh sách timeline của video.
-- `POST /api/signal-timelines/`
-  - Tạo timeline từ cấu hình thủ công hoặc theo thời gian (timed generator).
-  - Backend xác thực không cho phép pha nào có A và B cùng xanh.
-- `GET /api/signal-timelines/<str:timeline_id>/phase_at/?at_ms=<int>`
-  - Tra cứu pha đèn tại mốc thời gian video `at_ms`.
+Các endpoint thay đổi dữ liệu hoặc điều khiển thiết bị yêu cầu kết nối local. Các lệnh có body JSON gửi `Content-Type: application/json`, trừ tải MP4 dùng multipart.
 
-### 3.5. Chạy Rule & Sự Kiện (RuleRuns & Events)
-- `POST /api/rules/run/`
-  - Body:
-    ```json
-    {
-      "tracking_run_id": "run_20261105_093319_774",
-      "source_id": "vd3.mp4",
-      "scene_config_id": "scene_vd3_v1",
-      "signal_timeline_id": null
-    }
-    ```
-  - `signal_timeline_id` là tùy chọn. Với MP4 mẫu không có pha đèn được ghi đồng bộ, để trống: chỉ xét các quy tắc không cần tín hiệu đèn. Chỉ truyền timeline khi có dữ liệu pha thực sự khớp với video; không dùng pha Uno hiện tại cho video cũ.
-  - Gọi Rule Engine (Subagent C) xử lý `tracks.jsonl`, sinh `events.jsonl`.
-  - Gọi Evidence Service (Subagent A) cắt ảnh toàn cảnh + crop cho mỗi event.
-  - Lưu vào cơ sở dữ liệu `ViolationEvent`.
-- `GET /api/events/`
-  - Query parameters: `?run_id=...&rule_type=...&review_status=...`
-  - Trả về danh sách sự kiện vi phạm.
-- `PATCH /api/events/<str:event_id>/review/`
-  - Body: `{"review_status": "confirmed" | "dismissed" | "pending", "note": "..."}`
-  - Cập nhật trạng thái duyệt của sự kiện.
-- `GET /media/evidence/<str:filename>`
-  - Phục vụ ảnh chứng cứ (ảnh toàn cảnh box ID và crop xe).
+## Thực nghiệm lịch sử
 
-### 3.6. DroidCam Live & Thiết bị Giả lập
-- `POST /api/live/connect/`
-  - Body: `{"url": "http://192.168.1.20:4747/video"}`
-  - Thử kết nối URL, khởi động bộ đọc frame mới nhất trong thread nền.
-- `GET /api/live/preview/`
-  - Trả về frame JPEG mới nhất từ bộ đệm.
-- `GET /api/live/status/`
-  - Trả về: `{"status": "connected"|"disconnected"|"error", "frame_age_ms": 45, "dropped_frames": 2}`.
-
----
-
-## 4. Kiểm thử tích hợp Lead sẽ chạy
-
-1. `python manage.py check` sạch, không cảnh báo nghiêm trọng.
-2. `pytest tests/` chạy pass toàn bộ test backend + rule engine.
-3. Test tua video bằng HTTP Range (Header `Range: bytes=0-1024`, trả mã `206`).
-4. Test chạy 1 tracking job trên `vd3.mp4`, kiểm tra `tracks.jsonl` được tạo ra.
-5. Test kích hoạt 1 lần của Rule Engine: xe xuất hiện 30 frame liên tiếp sau khi vi phạm chỉ phát đúng **1 event**, không tăng khi import/chạy lại.
-6. Mở trình duyệt Web local: kiểm tra bố cục 75/25, Canvas phủ box/ID khi video chạy, editor vẽ được A/B, bảng đèn chuyển đúng pha.
+Hướng dẫn cũ về xử lý video nền và các endpoint liên quan được lưu ở [tài liệu tại commit `4d42ec5`](https://github.com/n23dccn155-gif/TrafficMonitor_IOT/blob/4d42ec597252f156320f72aaea67fb06f345961a/docs/WEB_API_CONTRACT.md). Các bảng SQLite cũ vẫn tồn tại để giữ liên kết với các lượt chạy đã lưu.
