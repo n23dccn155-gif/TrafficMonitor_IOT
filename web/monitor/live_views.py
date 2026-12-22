@@ -237,7 +237,7 @@ def live_processing_api(request):
             if not scene:
                 return JsonResponse({"error": "Không tìm thấy quy ước đường đã lưu cho video này"}, status=404)
             return JsonResponse(
-                manager.start(scene, signal_config=None, source_mode="mp4", video_filename=source_id),
+                manager.start(scene, data.get("signal"), source_mode="mp4", video_filename=source_id),
                 status=202,
             )
 
@@ -266,7 +266,7 @@ def live_phase_api(request):
     try:
         manager = LiveProcessingManager.get_instance()
         if not manager.set_signal(data):
-            return JsonResponse({"error": "Nhận diện trực tiếp chưa hoạt động"}, status=409)
+            return JsonResponse({"error": "Chưa có phiên nhận diện dùng đèn web"}, status=409)
         return JsonResponse(manager.get_status()["signal"])
     except (ValueError, TypeError, AttributeError) as exc:
         return JsonResponse({"error": str(exc)}, status=400)

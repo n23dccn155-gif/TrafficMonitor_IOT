@@ -575,13 +575,14 @@ class SignalPanel {
     };
   }
 
-  setServerDriven(on) {
+  setServerDriven(on, drivesArduino = true) {
     this.serverDriven = on;
+    this.serverDrivesArduino = on && drivesArduino;
     if (on) {
       this.stopTimedCycle();
       if (this.hardwareEnabled) {
         const port = document.getElementById("arduinoPort")?.value?.trim()?.toUpperCase();
-        if (port) this.showHardwareStatus(`${port}: theo timer nhận diện`);
+        if (port) this.applyHardwareState({ port });
       }
     } else {
       this.warmingUp = false;
@@ -778,7 +779,9 @@ class SignalPanel {
 
   applyHardwareState(state) {
     if (this.serverDriven) {
-      this.showHardwareStatus(`${state.port}: theo timer nhận diện`);
+      this.showHardwareStatus(this.serverDrivesArduino
+        ? `${state.port}: theo timer nhận diện`
+        : `${state.port}: chạy riêng với đèn web`);
       return;
     }
     if (state.green_a != null) this.greenA = state.green_a;

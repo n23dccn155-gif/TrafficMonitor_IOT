@@ -203,6 +203,62 @@ def test_live_manager_mp4_mode_monotonic_ids_across_seek_and_no_red_light(tmp_pa
         manager.stop()
 
 
+@pytest.mark.django_db(transaction=True)
+@pytest.mark.parametrize(("phase", "expected_red"), [("A_GREEN", 0), ("B_GREEN", 1)])
+def test_mp4_crossing_is_scored_against_web_signal(tmp_path, phase, expected_red):
+    mp4 = _write_test_mp4(tmp_path / "stop_line.mp4", frame_count=10, fps=10)
+    data = _sample_scene(mp4.name, "mp4_web_signal")
+    data["roads"]["A"]["signal_group"] = "A"
+    data["roads"]["A"]["stop_lines"][0]["direction_region_id"] = "A1"
+    scene = SceneConfigRecord.objects.create(
+        scene_id=data["scene_id"], source_id=mp4.name, version=1, data_json=data,
+    )
+    manager = LiveProcessingManager()
+    manager._model = (object(), "cpu")
+    manager._model_ready.set()
+
+    def moving_tracks(_result, _direct, _size, _roi, _polygons, _image, timestamp_ms, *_):
+        y = min(120, 35 + timestamp_ms // 5)
+        return [{
+            "track_id": 17, "vehicle_type": "car", "confirmed": True,
+            "track_quality": "confirmed", "observation_kind": "detection",
+            "class_confidence": 0.95, "bbox_xyxy": [126, y - 28, 154, y],
+            "ground_point_xy": [140, y], "trajectory_xy": [],
+        }], [], {}
+
+    try:
+        with (
+            override_settings(DATA_RAW_DIR=tmp_path, MEDIA_ROOT=tmp_path),
+            patch.object(manager, "prepare"),
+            patch.object(manager, "_run_model_inference", return_value=(None, 1, True, (320, 240))),
+            patch.object(manager, "_extract_frame_tracks", side_effect=moving_tracks),
+            patch.object(ArduinoSignalService, "command") as arduino_cmd,
+        ):
+            start = manager.start(
+                scene, {"mode": "manual", "phase": phase}, source_mode="mp4", video_filename=mp4.name,
+            )
+            assert start["phase"] == phase
+            deadline = time.monotonic() + 3
+            while time.monotonic() < deadline:
+                frame = manager.get_status()["frame"] or {}
+                if frame.get("video_timestamp_ms", 0) >= 800:
+                    break
+                time.sleep(0.02)
+            else:
+                pytest.fail(f"Không xử lý đến cuối clip: {manager.get_status()}")
+            manager.stop()
+            events = ViolationEventRecord.objects.filter(rule_run_id=start["run_id"], rule_type="red_light")
+            assert events.count() == expected_red
+            if expected_red:
+                event = events.get()
+                assert event.signal_source == "web_signal_mp4"
+                assert 200 <= event.event_timestamp_ms <= 500
+                assert "ca thử theo đèn web" in event.reason
+            arduino_cmd.assert_not_called()
+    finally:
+        manager.stop()
+
+
 def test_mp4_duplicate_event_dedup_helper():
     ev1 = SimpleNamespace(rule_type="wrong_way", event_timestamp_ms=5000, bbox_xyxy=[100, 100, 160, 160])
     ev2_same = SimpleNamespace(rule_type="wrong_way", event_timestamp_ms=5900, bbox_xyxy=[110, 105, 170, 165])
@@ -252,6 +308,7 @@ def test_mp4_live_processing_and_playback_http_apis(client, tmp_path):
                         "source_type": "mp4",
                         "source_id": mp4.name,
                         "scene_config_id": scene.scene_id,
+                        "signal": {"mode": "manual", "phase": "A_GREEN"},
                     }),
                     content_type="application/json",
                 )
@@ -259,6 +316,17 @@ def test_mp4_live_processing_and_playback_http_apis(client, tmp_path):
                 payload = res.json()
                 assert payload["source_type"] == "mp4"
                 assert payload["playback"]["filename"] == mp4.name
+                assert payload["signal"]["phase"] == "A_GREEN"
+                assert manager._signal_thread is None
+
+                changed = client.post(
+                    "/api/live/phase/",
+                    {"mode": "manual", "phase": "B_GREEN"},
+                    content_type="application/json",
+                )
+                assert changed.status_code == 200
+                assert changed.json()["phase"] == "B_GREEN"
+                assert manager.timeline.mode == "web_signal_mp4"
 
                 # Preview endpoint serves JPEG from VideoStreamSource
                 preview = client.get("/api/live/preview/")

@@ -303,13 +303,15 @@ def test_red_light_all_yellow_permits_both_signal_groups(sample_scene):
 def test_red_light_uses_estimated_crossing_time_at_phase_change(sample_scene, sample_timeline):
     from src.traffic_monitor.traffic_rules.rules.red_light import RedLightRule
 
-    def crossing(first_ms, first_y, second_ms, second_y, track_id):
+    def crossing(first_ms, first_y, second_ms, second_y, track_id, signal_times=None):
         rule = RedLightRule(f"phase_{track_id}")
         events = []
         for index, (at_ms, y) in enumerate(((first_ms, first_y), (second_ms, second_y))):
             obs = TrackObservation(track_id=track_id, ground_point_xy=[250, y],
                                    bbox_xyxy=[230, y - 40, 270, y])
             frame = TrackFrame("CAM_01", index, at_ms, [1000, 1000], [obs])
+            if signal_times is not None:
+                frame.signal_timestamp_ms = signal_times[index]
             event = rule.evaluate(obs, frame, sample_scene, sample_timeline)
             if event:
                 events.append(event)
@@ -321,6 +323,12 @@ def test_red_light_uses_estimated_crossing_time_at_phase_change(sample_scene, sa
     red_events = crossing(1400, 290, 1600, 310, 306)
     assert len(red_events) == 1
     assert red_events[0].event_timestamp_ms == 1500
+
+    # The MP4 crossing is at 9.1 s in both passes. The web signal runs separately.
+    assert crossing(9000, 290, 9200, 310, 307, signal_times=(300, 500)) == []
+    web_red = crossing(9000, 290, 9200, 310, 308, signal_times=(1400, 1600))
+    assert len(web_red) == 1 and "ALL_RED" in web_red[0].reason
+    assert web_red[0].event_timestamp_ms == 9100
 
 
 def test_lane_encroachment_single_event(sample_scene, sample_timeline):

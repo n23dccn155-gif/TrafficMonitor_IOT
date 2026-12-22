@@ -195,12 +195,7 @@ class Application {
       s1.classList.add("completed");
       s2.classList.add("active");
     } else if (step === 3) {
-      // Live mode is phase-driven by the server: startLiveProcessing() enables the
-      // timed look only after the backend acknowledges the run, so never start a
-      // local cycle here. Only MP4 replay uses the local timed cycle.
-      if (this.selectedSourceType === "mp4" && this.signalPanel?.mode === "timed") {
-        this.signalPanel.startTimedCycle();
-      }
+      // The server applies the web signal when recognition starts.
       s1.classList.add("completed");
       s2.classList.add("completed");
       s3.classList.add("active");
@@ -241,7 +236,7 @@ class Application {
       if (mp4PlaybackBar) mp4PlaybackBar.style.display = this.selectedSourceType === "mp4" ? "flex" : "none";
       if (timecodeDisplay) timecodeDisplay.style.display = this.selectedSourceType === "mp4" ? "none" : "inline";
       if (signalContextNote) signalContextNote.textContent = this.selectedSourceType === "mp4"
-        ? "Video mẫu không có dữ liệu pha đèn: bảng đèn chạy độc lập, không dùng để chấm vượt đèn đỏ."
+        ? "MP4: xét vượt đỏ theo màu trên bảng đèn web để chạy thử."
         : "Camera trực tiếp: pha đèn được dùng để xét vượt đèn đỏ.";
 
       let liveImg = document.getElementById("liveMonitorImg");
@@ -592,6 +587,7 @@ class Application {
             source_type: "mp4",
             source_id: this.currentVideo,
             scene_config_id: this.currentSceneId,
+            signal: this.signalPanel.serverConfig(),
           }
         : {
             source_type: "live",
@@ -606,20 +602,18 @@ class Application {
       const data = await res.json();
       if (!res.ok) throw new Error(data.error || "Không khởi động được nhận diện");
       this.currentRuleRunId = data.run_id;
+      this.signalPanel.setServerDriven(true, !isMp4);
+      this.signalPanel.applyServerState(data.signal);
       if (isMp4) {
         this._applyMp4PlaybackState(data.playback);
         const liveImg = document.getElementById("liveMonitorImg");
         if (liveImg) this.startLivePreview(liveImg);
-      } else {
-        this.signalPanel.setServerDriven(true);
-        this.signalPanel.applyServerState(data.signal);
       }
       this.eventsManager.loadEvents(this.currentRuleRunId);
       this.startLivePolling();
     } catch (e) {
       // Failed to start: do not pretend the run is being monitored.
       this.currentRuleRunId = null;
-      if (!isMp4) this.signalPanel.setServerDriven(false);
       this.stopLivePolling();
       this._setMonitoringBadge(`Lỗi xử lý: ${e.message}`, "red");
     }
@@ -655,14 +649,12 @@ class Application {
         if (data.run_id === this.currentRuleRunId) {
           if (isMp4) {
             if (data.playback) this._applyMp4PlaybackState(data.playback);
-          } else {
-            // A response that started before the latest manual phase send must not
-            // overwrite the newer phase the user just picked.
-            const signalIsStale = (this.signalConfigSeq || 0) !== seqAtStart
-              || (this.lastSignalSentAt && Date.now() - this.lastSignalSentAt < 1000);
-            if (!signalIsStale) this.signalPanel.applyServerState(data.signal);
-            if (data.signal_warning) this.signalPanel.showHardwareStatus(data.signal_warning);
           }
+          // Don't overwrite an operator's recent phase change with an older poll.
+          const signalIsStale = (this.signalConfigSeq || 0) !== seqAtStart
+            || (this.lastSignalSentAt && Date.now() - this.lastSignalSentAt < 1000);
+          if (!signalIsStale) this.signalPanel.applyServerState(data.signal);
+          if (!isMp4 && data.signal_warning) this.signalPanel.showHardwareStatus(data.signal_warning);
           const isPausedOrEnded = isMp4 && Boolean(data.playback?.paused || data.playback?.ended);
           const frameWithLag = data.frame ? { ...data.frame, result_age_ms: data.result_age_ms } : null;
           this.player.setLiveFrame(!isPausedOrEnded && data.result_age_ms > 5000 ? null : frameWithLag);

@@ -97,6 +97,8 @@ class RedLightRule(BaseRule):
             f"Xe ID {observation.track_id} ({observation.vehicle_type}) cắt qua vạch dừng {stop_line_id} "
             f"của Tuyến {signal_group} khi tín hiệu đang {phase} tại mốc {crossing_ms}ms"
         )
+        if timeline.mode == "web_signal_mp4":
+            reason += " (ca thử theo đèn web)"
         return ViolationEvent(
             event_id=event_id,
             tracking_run_id=self.rule_run_id,
@@ -134,6 +136,7 @@ class RedLightRule(BaseRule):
             {
                 "prev_pt": None,
                 "prev_ms": None,
+                "prev_signal_ms": None,
                 "last_frame_index": frame.frame_index,
                 "passed_on_permitted_phase": {},
                 "pending_crossing": None,
@@ -143,8 +146,10 @@ class RedLightRule(BaseRule):
 
         prev_pt = hist["prev_pt"]
         prev_ms = hist["prev_ms"]
+        prev_signal_ms = hist["prev_signal_ms"]
         hist["prev_pt"] = pt
         hist["prev_ms"] = frame.video_timestamp_ms
+        hist["prev_signal_ms"] = frame.signal_time_ms
         hist["last_frame_index"] = frame.frame_index
         recent = hist["recent_bboxes"]
         cutoff_ms = frame.video_timestamp_ms - 2000
@@ -297,7 +302,10 @@ class RedLightRule(BaseRule):
                         prev_pt[1] + crossing_fraction * move_dy,
                     ]
                     crossing_ms = round(prev_ms + crossing_fraction * (frame.video_timestamp_ms - prev_ms))
-                    current_phase = timeline.get_phase_at(crossing_ms)
+                    signal_crossing_ms = round(
+                        prev_signal_ms + crossing_fraction * (frame.signal_time_ms - prev_signal_ms)
+                    )
+                    current_phase = timeline.get_phase_at(signal_crossing_ms)
 
                     if current_phase == "UNKNOWN":
                         # Insufficient evidence due to missing signal log; keep checking

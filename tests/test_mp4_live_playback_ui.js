@@ -162,6 +162,41 @@ async function main() {
   });
   assert.equal(playBtn.textContent, "▶ Phát lại");
 
+  // Starting an MP4 sends the existing web signal config and renders the same
+  // server signal used for scoring, with no hardware control for this source.
+  const originalFetch = global.fetch;
+  const webSignal = { mode: "manual", phase: "B_GREEN" };
+  const startApp = new Application();
+  startApp.currentStep = 3;
+  startApp.currentVideo = "demo.mp4";
+  startApp.currentSceneId = "scene_demo";
+  let startRequest;
+  let renderedSignal;
+  let syncMode;
+  startApp.signalPanel = {
+    serverConfig: () => webSignal,
+    setServerDriven: (...args) => { syncMode = args; },
+    applyServerState: (signal) => { renderedSignal = signal; },
+  };
+  startApp.eventsManager = { loadEvents() {} };
+  startApp.startLivePreview = () => {};
+  startApp.startLivePolling = () => {};
+  try {
+    global.fetch = async (url, options) => {
+      assert.equal(url, "/api/live/processing/");
+      startRequest = JSON.parse(options.body);
+      return { ok: true, json: async () => ({ run_id: "mp4_1", signal: webSignal }) };
+    };
+    await startApp.startLiveProcessing();
+    assert.deepEqual(startRequest, {
+      source_type: "mp4", source_id: "demo.mp4", scene_config_id: "scene_demo", signal: webSignal,
+    });
+    assert.deepEqual(syncMode, [true, false]);
+    assert.deepEqual(renderedSignal, webSignal);
+  } finally {
+    global.fetch = originalFetch;
+  }
+
   // 2. Player paused freeze + segment_id violation isolation + lerp clear on segment change.
   const player = new VideoCanvasPlayer("mainVideo", "overlayCanvas");
   player.resizeCanvas();

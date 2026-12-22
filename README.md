@@ -107,7 +107,7 @@ Giao diện chạy theo 3 bước:
 
 1. **Chọn nguồn** — tải file MP4 lên / chọn video trong `data/raw/`, hoặc nhập URL DroidCam live (`http://<IP>:4747/video`).
 2. **Vẽ quy ước tĩnh** — trên một frame chụp, vẽ *vùng Đường A*, *tim Đường A*, *Stop A1*, *Stop A2* và tương tự cho Đường B. Editor tự chia làn, suy ra chiều xe và tạo vùng giữa ngã tư.
-3. **Giám sát tự động** — bấm **Lưu và Chạy** ở bước vẽ. MP4 phát và nhận diện cùng lúc. Bạn có thể tạm dừng, phát lại, kéo thanh thời gian hoặc bấm một cảnh báo để về đoạn tương ứng. MP4 xét ngược chiều và lấn vạch. Với DroidCam, web dùng lịch pha của phiên trực tiếp để xét thêm vượt đèn đỏ. Mỗi cảnh báo có ảnh toàn cảnh và ảnh cắt xe để duyệt.
+3. **Giám sát tự động** — bấm **Lưu và Chạy** ở bước vẽ. MP4 phát và nhận diện cùng lúc. Chọn tự động hoặc bấm màu đèn thủ công trên bảng đèn để thử vượt đỏ. Khi xe cắt vạch lúc tuyến của xe đang đỏ trên web, hệ thống có thể ghi cảnh báo **ca thử theo đèn web**. Với DroidCam, cùng bảng đèn dùng lịch của phiên camera trực tiếp. Mỗi cảnh báo có ảnh toàn cảnh và ảnh cắt xe để duyệt.
 
 YOLOv8n phát hiện tốt hơn với xe thật. Xe mô hình nhỏ có thể không được nhận ra dù camera và web chạy đúng; cần thử trên clip sa bàn và huấn luyện model với ảnh xe mô hình nếu muốn đánh giá vi phạm đáng tin cậy.
 
@@ -154,7 +154,7 @@ Các file nặng hoặc sinh ra lúc chạy bị `.gitignore`, không đẩy lê
 
 2. **Canvas Editor** — vẽ quy ước đường trên frame chụp; phần vẽ là quy ước để xét luật, không huấn luyện AI. Box YOLO không có ID chỉ dùng kiểm tra, không dùng chấm vi phạm; chỉ xe có ID ByteTrack và độ tin cậy đủ cao mới vào bộ quy tắc.
 
-3. **Bảng đèn tín hiệu** — Tab **Tự động** có sáu thời lượng: xanh A, vàng A, đỏ chung sau A, xanh B, vàng B và đỏ chung sau B. Chu kỳ là tổng sáu giá trị. Thời gian đỏ của từng tuyến bằng chu kỳ trừ xanh và vàng của tuyến đó. Đèn chạy độc lập khi xem MP4. Trong phiên camera trực tiếp, chế độ **Cả hai vàng** tạm dừng xét luật trong khi YOLO tiếp tục theo dõi xe.
+3. **Bảng đèn tín hiệu** — Tab **Tự động** có sáu thời lượng: xanh A, vàng A, đỏ chung sau A, xanh B, vàng B và đỏ chung sau B. Chu kỳ là tổng sáu giá trị. Thời gian đỏ của từng tuyến bằng chu kỳ trừ xanh và vàng của tuyến đó. Khi phát MP4, luật vượt đỏ dùng màu đang chạy trên web để thử hệ thống. Tạm dừng hoặc tua clip không đặt lại đèn. **Cả hai vàng** tạm dừng xét luật trong khi YOLO tiếp tục theo dõi xe.
 
 4. **Cảnh báo và bằng chứng** — web lưu thời điểm phát hiện theo đồng hồ máy chủ, mốc trong phiên hoặc MP4, ảnh toàn cảnh và ảnh cắt xe. Mốc MP4 dùng khi bấm xem lại. Danh sách và đồng hồ góc màn hình hiển thị giờ Việt Nam.
 

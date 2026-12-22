@@ -175,7 +175,7 @@ class RuleEngine:
             r.reset()
 
     def process_frame(self, frame: TrackFrame) -> List[ViolationEvent]:
-        manual_control = bool(self.timeline and self.timeline.get_phase_at(frame.video_timestamp_ms) == "ALL_YELLOW")
+        manual_control = bool(self.timeline and self.timeline.get_phase_at(frame.signal_time_ms) == "ALL_YELLOW")
         if manual_control != self._manual_control:
             for rule in self.rules:
                 rule.reset()

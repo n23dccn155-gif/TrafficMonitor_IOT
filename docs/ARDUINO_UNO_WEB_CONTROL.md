@@ -20,6 +20,6 @@ Khi giám sát camera trực tiếp, Django lập lịch pha, dùng lịch đó 
 - Nếu không biết số COM, xem **Tools → Port** trong Arduino IDE hoặc **Device Manager → Ports (COM & LPT)**. Đóng IDE trước khi kết nối web.
 - Chọn cổng **USB Serial Device/Arduino Uno**, tránh chọn cổng **Standard Serial over Bluetooth link** nếu máy có cả hai.
 - Nếu màu LED thực tế khác bảng web, kiểm tra lại dây D2–D7 và cực LED. Đừng đổi thứ tự chân trong web mà chưa đối chiếu mạch.
-- Khi phát MP4, bảng đèn chạy riêng. Luồng MP4 xét ngược chiều và lấn vạch. **Camera trực tiếp** dùng lịch pha Django để xét thêm vượt đỏ.
+- Khi phát MP4 trên dashboard, hệ thống có thể xét vượt đỏ theo màu đang hiện trên bảng đèn web để chạy thử. Phiên MP4 không gửi các pha đó sang Uno. Khi giám sát camera trực tiếp, Django vẫn gửi pha cho Uno nếu đã kết nối.
 
 API USB chỉ nhận yêu cầu từ máy đang chạy Django. Để điều khiển qua mạng, cần thêm xác thực và cơ chế phân quyền trước khi mở endpoint ra ngoài.

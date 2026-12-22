@@ -237,7 +237,7 @@ class LiveProcessingManager:
                     raise ValueError("Thiếu tên file video MP4 để phát trực tiếp.")
                 # Validate filename before stopping any running session.
                 get_safe_video_path(video_filename)
-                parsed_signal = None
+                parsed_signal = parse_live_signal_config(signal_config) if signal_config is not None else None
             else:
                 camera = DroidCamManager.get_instance()
                 if not camera.get_status()["connected"]:
@@ -252,7 +252,7 @@ class LiveProcessingManager:
                 source.open(video_filename)
                 prefix = "mp4live_"
                 video_id = video_filename
-                timeline_mode = "unknown"
+                timeline_mode = "web_signal_mp4" if parsed_signal is not None else "unknown"
             else:
                 source = DroidCamManager.get_instance()
                 prefix = "live_"
@@ -279,7 +279,7 @@ class LiveProcessingManager:
                 self.latest_tracks = None
                 self.timeline = timeline
                 self.signal_timer = (
-                    LiveSignalTimer(timeline, parsed_signal, now_ms=0) if mode == "live" else None
+                    LiveSignalTimer(timeline, parsed_signal, now_ms=0) if parsed_signal is not None else None
                 )
                 self.signal_warning = ""
                 self.event_count = 0
@@ -365,14 +365,15 @@ class LiveProcessingManager:
             return has_session and self.status in {"STARTING", "RUNNING"}
 
     def set_signal(self, signal_config: dict) -> bool:
-        """Change timer durations or switch to a manual phase during a live run."""
+        """Change the web signal for the active recognition session."""
         signal_config = parse_live_signal_config(signal_config)
         protect_hardware = ArduinoSignalService.get_instance().is_connected()
         with self._lock:
             if self.signal_timer is None or self.status not in {"STARTING", "RUNNING"}:
                 return False
             self.signal_timer.configure(
-                signal_config, self._run_ms(), protect_hardware=protect_hardware
+                signal_config, self._run_ms(),
+                protect_hardware=self.source_mode == "live" and protect_hardware,
             )
             return True
 
@@ -838,6 +839,17 @@ class LiveProcessingManager:
                 if frame_sample is None:
                     continue
                 source_frame, timestamp_ms, frame_age_ms, seek_epoch, source_paused, source_ended = frame_sample
+                # MP4 seeks use the clip's time. The web signal keeps running on the session clock.
+                signal_timestamp_ms = self._run_ms() if is_mp4_source else timestamp_ms
+                if is_mp4_source:
+                    with self._lock:
+                        if self.signal_timer is not None:
+                            self.signal_timer.advance(signal_timestamp_ms)
+                        paused = timeline.get_phase_at(signal_timestamp_ms) == "ALL_YELLOW"
+                    if paused != state.was_paused:
+                        engine.reset()
+                        state.segment_index += 1
+                        state.was_paused = paused
                 track_filter.next_frame()
                 source_h, source_w = source_frame.shape[:2]
                 processing_size = [source_w, source_h]
@@ -930,11 +942,17 @@ class LiveProcessingManager:
                         self.signal_timer.advance(self._run_ms())
                         enforcement_paused = (
                             self.signal_timer.paused
-                            or timeline.get_phase_at(timestamp_ms) == "ALL_YELLOW"
+                            or timeline.get_phase_at(signal_timestamp_ms) == "ALL_YELLOW"
                         )
                     else:
                         enforcement_paused = False
-                    events = [] if (enforcement_paused or frame_failed) else engine.process_frame(TrackFrame.from_dict(frame_data))
+                    if enforcement_paused or frame_failed:
+                        events = []
+                    else:
+                        rule_frame = TrackFrame.from_dict(frame_data)
+                        if is_mp4_source:
+                            rule_frame.signal_timestamp_ms = signal_timestamp_ms
+                        events = engine.process_frame(rule_frame)
                 if events:
                     self._record_and_enqueue_violations(
                         run_id, events, tracks, timestamp_ms, processing_size,

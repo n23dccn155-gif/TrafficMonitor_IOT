@@ -63,6 +63,11 @@ class TrackFrame:
     processing_size: List[int]
     tracks: List[TrackObservation]
     segment_id: str = "seg0"
+    signal_timestamp_ms: Optional[int] = None
+
+    @property
+    def signal_time_ms(self) -> int:
+        return self.video_timestamp_ms if self.signal_timestamp_ms is None else self.signal_timestamp_ms
 
     @classmethod
     def from_dict(cls, data: dict) -> TrackFrame:

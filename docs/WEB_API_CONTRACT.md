@@ -25,11 +25,11 @@ Với cấu hình cảnh, `source_id` là tên file MP4 hoặc `live` cho camera
 | `GET /api/live/status/` | Trạng thái kết nối DroidCam và tuổi khung hình. |
 | `GET /api/live/preview/` | Khung JPEG mới nhất từ nguồn đang dùng. |
 | `GET /api/live/stream/` | Luồng MJPEG cho màn hình giám sát. |
-| `POST /api/live/processing/` | Bắt đầu phiên và trả `202`. MP4 gửi `source_type: "mp4"`, `source_id` và `scene_config_id`. DroidCam gửi `source_type: "live"`, `scene_config_id` và `signal`. |
+| `POST /api/live/processing/` | Bắt đầu phiên và trả `202`. MP4 gửi `source_type: "mp4"`, `source_id` và `scene_config_id`. Dashboard cũng gửi `signal` để thử vượt đỏ theo bảng đèn web. DroidCam gửi `source_type: "live"`, `scene_config_id` và `signal`. |
 | `GET /api/live/processing/` | Trạng thái phiên, `run_id`, dữ liệu nhận diện gần nhất, trạng thái model và `playback` nếu là MP4. |
 | `DELETE /api/live/processing/` | Dừng phiên và đóng nguồn MP4 đang mở nếu có. |
 | `POST /api/live/playback/` | JSON có `action` là `pause`, `resume`, `toggle_pause`, `restart` hoặc `seek`. Với `seek`, thêm `position_ms` tính từ đầu clip. Trả về `playback` với `current_ms`, `duration_ms`, `paused`, `ended` và `seek_epoch`. |
-| `POST /api/live/phase/` | Cập nhật lịch đèn của phiên camera trực tiếp. Body là cấu hình `signal` bên dưới. |
+| `POST /api/live/phase/` | Cập nhật bảng đèn của phiên đang dùng đèn web. Body là cấu hình `signal` bên dưới. |
 
 Ví dụ bắt đầu MP4 sau khi lưu quy ước:
 
@@ -37,15 +37,16 @@ Ví dụ bắt đầu MP4 sau khi lưu quy ước:
 {
   "source_type": "mp4",
   "source_id": "vd3.mp4",
-  "scene_config_id": "scene_vd3_v1"
+  "scene_config_id": "scene_vd3_v1",
+  "signal": {"mode": "manual", "phase": "B_GREEN"}
 }
 ```
 
-`frame` trong trạng thái phiên có `segment_id`, `frame_index`, `video_timestamp_ms`, `processing_size`, `tracks` và `yolo_detections`. Mỗi track có ID, khung bao, điểm đại diện trên mặt đường và các điểm quỹ đạo. Khi tua MP4, trình theo dõi bắt đầu đoạn mới. Đèn trên dashboard có lịch riêng khi xem MP4. Bộ xét luật của phiên MP4 dùng pha `UNKNOWN` và xét các lỗi ngược chiều, lấn vạch.
+`frame` trong trạng thái phiên có `segment_id`, `frame_index`, `video_timestamp_ms`, `processing_size`, `tracks` và `yolo_detections`. Mỗi track có ID, khung bao, điểm đại diện trên mặt đường và các điểm quỹ đạo. Khi tua MP4, trình theo dõi bắt đầu đoạn mới. Nếu có `signal`, hệ thống xét vượt đỏ bằng pha đèn web tại thời điểm xử lý khung hình. Tua và tạm dừng MP4 không đặt lại đèn web. Cảnh báo vượt đỏ của ca thử ghi `signal_source: "web_signal_mp4"`, còn `event_timestamp_ms` vẫn là mốc trong clip. API MP4 gọi thiếu `signal` giữ pha `UNKNOWN` và chỉ xét ngược chiều, lấn vạch.
 
 ## Tín hiệu giao thông và Uno
 
-Cấu hình `signal` tự động của phiên camera có dạng:
+Cấu hình `signal` tự động có dạng:
 
 ```json
 {
