@@ -217,7 +217,7 @@ def test_mp4_crossing_is_scored_against_web_signal(tmp_path, phase, expected_red
     manager._model = (object(), "cpu")
     manager._model_ready.set()
 
-    def moving_tracks(_result, _direct, _size, _roi, _polygons, _image, timestamp_ms, *_):
+    def moving_tracks(_result, _size, _roi, _polygons, _image, timestamp_ms, *_):
         y = min(120, 35 + timestamp_ms // 5)
         return [{
             "track_id": 17, "vehicle_type": "car", "confirmed": True,
@@ -230,7 +230,7 @@ def test_mp4_crossing_is_scored_against_web_signal(tmp_path, phase, expected_red
         with (
             override_settings(DATA_RAW_DIR=tmp_path, MEDIA_ROOT=tmp_path),
             patch.object(manager, "prepare"),
-            patch.object(manager, "_run_model_inference", return_value=(None, 1, True, (320, 240))),
+            patch.object(manager, "_run_model_inference", return_value=(None, 1, (320, 240))),
             patch.object(manager, "_extract_frame_tracks", side_effect=moving_tracks),
             patch.object(ArduinoSignalService, "command") as arduino_cmd,
         ):

@@ -36,8 +36,7 @@ from .input_optimizer import (
     yolo_input_size,
 )
 
-TRACKER_CONFIG = str(Path(__file__).with_name("bytetrack_live.yaml"))
-DETECT_CONF = 0.1  # thấp để ByteTrack có box cho bước ghép thứ hai; lọc thật ở TrackFilter
+DETECT_CONF = 0.1  # thấp để bước bridge của TrackFilter nối dài track khi conf tụt tạm thời; lọc thật ở TrackFilter
 # P1: một lần suy luận lỗi không được tắt nhận diện của cả phiên.
 # Thử lại tối đa ngần này khung liên tiếp trên cùng model đã nạp; quá số này thì
 # giữ model nhưng dừng gọi suy luận và báo người vận hành khởi động lại nhận diện.
@@ -68,8 +67,6 @@ class _WorkerState:
     last_camera_timestamp: int = 0
     last_frame_seq: int = 0
     last_seek_epoch: int = 0
-    last_roi_size: tuple[int, int] | None = None
-    model_reset: bool = False
     inference_failures: int = 0
     inference_halted: bool = False
     segment_index: int = 0
@@ -460,7 +457,6 @@ class LiveProcessingManager:
                 # while keeping monotonic IDs and learned car scale intact.
                 track_filter.clear(reset_ids=False)
                 engine.reset()
-                state.model_reset = False
                 state.segment_index += 1
                 state.last_timestamp_ms = 0
                 state.last_seek_epoch = seek_epoch
@@ -480,7 +476,6 @@ class LiveProcessingManager:
             # A reconnect starts a fresh local-ID space and rule segment.
             track_filter.clear(reset_ids=False)
             car_scale.clear()
-            state.model_reset = False
             state.segment_index += 1
         state.last_camera_timestamp = camera_timestamp
         with self._lock:
@@ -501,17 +496,11 @@ class LiveProcessingManager:
         state.last_timestamp_ms = timestamp_ms
         return source_frame, timestamp_ms, frame_age_ms, 0, False, False
 
-    def _run_model_inference(self, model_pair, model_backend, source_frame, roi, roi_polygons, state: _WorkerState, stop_event):
-        """Crop ROI, select adaptive imgsz, and run YOLO predict/track inside _model_lock."""
+    def _run_model_inference(self, model_pair, source_frame, roi, roi_polygons, stop_event):
+        """Crop ROI, select adaptive imgsz, and run YOLO predict inside _model_lock."""
         model, device = model_pair
-        use_direct = callable(getattr(model, "predict", None)) and (
-            model_backend in ("onnx", "pytorch") or not callable(getattr(model, "track", None))
-        )
         rx1, ry1, rx2, ry2 = roi
         roi_size = (rx2 - rx1, ry2 - ry1)
-        if state.last_roi_size is not None and roi_size != state.last_roi_size:
-            state.model_reset = False
-        state.last_roi_size = roi_size
         yolo_size = yolo_input_size(roi_size[0], roi_size[1])
         yolo_width, yolo_height = yolo_size
         # CPU: imgsz bám kích thước ROI thực tế (640..800) để nhanh gần gấp đôi
@@ -527,33 +516,23 @@ class LiveProcessingManager:
         with self._model_lock:
             if stop_event.is_set():
                 return None
-            if use_direct:
-                if roi_polygons:
-                    # Đọc đủ 80 class COCO (~0 ms phụ trội) để veto tay/chai/cốc/sách/điện thoại thật.
-                    result = model.predict(
-                        yolo_frame, conf=DETECT_CONF, imgsz=imgsz,
-                        agnostic_nms=False, device=device, verbose=False,
-                    )[0]
-                else:
-                    result = model.predict(
-                        yolo_frame, classes=detect_classes, conf=DETECT_CONF,
-                        imgsz=imgsz, agnostic_nms=True, device=device, verbose=False,
-                    )[0]
+            if roi_polygons:
+                # Đọc đủ 80 class COCO (~0 ms phụ trội) để veto tay/chai/cốc/sách/điện thoại thật.
+                result = model.predict(
+                    yolo_frame, conf=DETECT_CONF, imgsz=imgsz,
+                    agnostic_nms=False, device=device, verbose=False,
+                )[0]
             else:
-                if not state.model_reset:
-                    for tracker in getattr(getattr(model, "predictor", None), "trackers", []):
-                        tracker.reset()
-                    state.model_reset = True
-                result = model.track(
-                    yolo_frame, persist=True, tracker=TRACKER_CONFIG, classes=detect_classes,
-                    conf=DETECT_CONF, imgsz=imgsz, agnostic_nms=True, device=device, verbose=False,
+                result = model.predict(
+                    yolo_frame, classes=detect_classes, conf=DETECT_CONF,
+                    imgsz=imgsz, agnostic_nms=True, device=device, verbose=False,
                 )[0]
         inference_ms = round((time.perf_counter() - infer_started) * 1000)
-        return result, inference_ms, use_direct, yolo_size
+        return result, inference_ms, yolo_size
 
     @staticmethod
     def _extract_frame_tracks(
-        result, use_direct, yolo_size, roi, roi_polygons, source_frame, timestamp_ms,
+        result, yolo_size, roi, roi_polygons, source_frame, timestamp_ms,
         road_detector, car_scale, track_filter,
     ):
         """Filter vehicle/proxy/veto detections, run surface detector, and update TrackFilter."""
@@ -568,10 +547,7 @@ class LiveProcessingManager:
         try:
             boxes = result.boxes
             raw_box_count = len(boxes) if boxes is not None else 0
-            without_track_id = (
-                0 if use_direct
-                else (raw_box_count if boxes is not None and boxes.id is None else 0)
-            )
+            without_track_id = 0
             bright_road = bool(roi_polygons) and road_detector.is_bright_road(source_frame, roi_polygons)
             vehicle_raw, proxy_raw, non_vehicle_raw = [], [], []
             if boxes is not None:
@@ -579,18 +555,17 @@ class LiveProcessingManager:
                     yolo_box = [int(round(v)) for v in box.xyxy[0].tolist()]
                     cls_id = int(box.cls.item())
                     conf = float(box.conf.item())
-                    raw_id = None if (use_direct or box.id is None) else int(box.id.item())
                     if cls_id in VEHICLE_CLASSES:
-                        vehicle_raw.append((yolo_box, cls_id, conf, raw_id))
+                        vehicle_raw.append((yolo_box, cls_id, conf))
                     elif cls_id in TABLETOP_PROXY_CLASSES:
-                        proxy_raw.append((yolo_box, cls_id, conf, raw_id))
+                        proxy_raw.append((yolo_box, cls_id, conf))
                     else:
-                        non_vehicle_raw.append((yolo_box, cls_id, conf, raw_id))
+                        non_vehicle_raw.append((yolo_box, cls_id, conf))
 
             # Bước A: Xe thật (car/motorcycle/bus/truck) ưu tiên cao nhất + khử trùng lặp nội bộ.
             frame_detections = []
             vehicle_raw.sort(key=lambda item: item[2], reverse=True)
-            for yolo_box, cls_id, conf, raw_id in vehicle_raw:
+            for yolo_box, cls_id, conf in vehicle_raw:
                 if not is_usable_vehicle_box(yolo_box, yolo_width, yolo_height):
                     rejected_box_count += 1
                     continue
@@ -604,7 +579,7 @@ class LiveProcessingManager:
                     car_scale.observe(mapped_box, width, height)
                 x1, y1, x2, y2 = mapped_box
                 frame_detections.append({
-                    "raw_id": raw_id,
+                    "raw_id": None,
                     "vehicle_type": result.names[cls_id],
                     "class_confidence": conf,
                     "bbox_xyxy": mapped_box,
@@ -616,7 +591,7 @@ class LiveProcessingManager:
             veto_boxes: list[list[int]] = []
             accepted_vehicles = list(frame_detections)
             proxy_raw.sort(key=lambda item: item[2], reverse=True)
-            for yolo_box, cls_id, conf, raw_id in proxy_raw:
+            for yolo_box, cls_id, conf in proxy_raw:
                 mapped_box = box_to_frame(yolo_box, yolo_size, roi)
                 if not roi_polygons or not box_in_roi(mapped_box, roi_polygons):
                     rejected_box_count += 1
@@ -636,7 +611,7 @@ class LiveProcessingManager:
                         continue
                     x1, y1, x2, y2 = mapped_box
                     frame_detections.append({
-                        "raw_id": raw_id,
+                        "raw_id": None,
                         "vehicle_type": "car",
                         "class_confidence": conf,
                         "bbox_xyxy": mapped_box,
@@ -648,7 +623,7 @@ class LiveProcessingManager:
                         veto_boxes.append(mapped_box)
 
             # Bước C: Negative Class Veto cho 72 lớp phi-phương-tiện (tay/người, chai, cốc, sách, kéo...).
-            for yolo_box, cls_id, conf, _ in non_vehicle_raw:
+            for yolo_box, cls_id, conf in non_vehicle_raw:
                 mapped_box = box_to_frame(yolo_box, yolo_size, roi)
                 if not is_non_vehicle_veto_box(cls_id, conf, mapped_box, width, height):
                     continue
@@ -676,10 +651,10 @@ class LiveProcessingManager:
                         "detector": "surface",
                     })
 
-            # Một lần cho cả frame: gán/ghép ID trực tiếp từ Frame 1 khi use_direct=True.
+            # Một lần cho cả frame: TrackFilter tự gán/ghép ID trực tiếp từ Frame 1.
             step = "track_update"
             states = track_filter.update_frame(
-                frame_detections, timestamp_ms, frame=source_frame, direct_tracking=use_direct,
+                frame_detections, timestamp_ms, frame=source_frame, direct_tracking=True,
             )
             step = "build_tracks"
             for detection, track_state in zip(frame_detections, states):
@@ -693,9 +668,6 @@ class LiveProcessingManager:
                     continue
                 if not track_state["confirmed"]:
                     unconfirmed_count += 1
-                    if not use_direct:
-                        yolo_detections.append(displayed)
-                        continue
                     if detection.get("detector") == "surface":
                         continue
                 yolo_tracks.append({
@@ -864,11 +836,9 @@ class LiveProcessingManager:
                     "veto_boxes": 0, "unconfirmed_tracks": 0, "surface_detections": 0,
                 }
                 inference_ms = 0
-                model_backend = ""
                 if self._model_ready.is_set():
                     with self._prepare_lock:
                         model_pair = self._model if isinstance(self._model, tuple) else None
-                        model_backend = self._model_backend
                 else:
                     model_pair = None
 
@@ -879,13 +849,13 @@ class LiveProcessingManager:
                     inference_attempted = True
                     try:
                         infer_out = self._run_model_inference(
-                            model_pair, model_backend, source_frame, roi, roi_polygons, state, stop_event,
+                            model_pair, source_frame, roi, roi_polygons, stop_event,
                         )
                         if infer_out is None:
                             break
-                        result, inference_ms, use_direct, yolo_size = infer_out
+                        result, inference_ms, yolo_size = infer_out
                         yolo_tracks, yolo_detections, counts = self._extract_frame_tracks(
-                            result, use_direct, yolo_size, roi, roi_polygons, source_frame,
+                            result, yolo_size, roi, roi_polygons, source_frame,
                             timestamp_ms, road_detector, car_scale, track_filter,
                         )
                     except _PostProcessError as exc:

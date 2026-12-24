@@ -165,8 +165,7 @@ def test_live_worker_processes_shared_camera_frames(client):
         cls=np.array([2]), conf=np.array([0.9]),
     )
     fake_model = SimpleNamespace(
-        predict=lambda *args, **kwargs: [],
-        track=lambda *args, **kwargs: [SimpleNamespace(
+        predict=lambda *args, **kwargs: [SimpleNamespace(
             boxes=OversizedBoxes([oversized]), names={2: "car"},
         )],
         predictor=None,
@@ -251,10 +250,10 @@ def test_live_untracked_yolo_detection_is_displayed_but_not_scored():
 
     box = SimpleNamespace(
         id=None, xyxy=np.array([[100, 100, 180, 160]]),
-        cls=np.array([2]), conf=np.array([0.8]),
+        cls=np.array([2]), conf=np.array([0.11]),
     )
     fake_model = SimpleNamespace(
-        track=lambda *args, **kwargs: [SimpleNamespace(
+        predict=lambda *args, **kwargs: [SimpleNamespace(
             boxes=UntrackedBoxes([box]), names={2: "car"},
         )], predictor=None,
     )
@@ -283,7 +282,7 @@ def test_live_untracked_yolo_detection_is_displayed_but_not_scored():
             frame = status["frame"]
             assert frame["tracks"] == []
             assert frame["yolo_detections"] == [{
-                "vehicle_type": "car", "class_confidence": 0.8,
+                "vehicle_type": "car", "class_confidence": 0.11,
                 "bbox_xyxy": [100, 100, 180, 160],
             }]
             assert frame["detection_stats"]["yolo_detections"] == 1
@@ -315,11 +314,11 @@ def test_live_vehicle_crossing_red_line_saves_current_frame_evidence(tmp_path):
         predictor = None
         calls = 0
 
-        def track(self, *args, **kwargs):
+        def predict(self, *args, **kwargs):
             y = (210, 230, 250, 270, 290)[min(self.calls, 4)]
             self.calls += 1
             box = SimpleNamespace(
-                id=FakeValue(42), xyxy=[FakeValue([100, y - 40, 150, y])],
+                id=None, xyxy=[FakeValue([100, y - 40, 150, y])],
                 cls=FakeValue(2), conf=FakeValue(0.9),
             )
             return [SimpleNamespace(boxes=FakeBoxes([box]), names={2: "car"})]
@@ -366,7 +365,7 @@ def test_live_vehicle_crossing_red_line_saves_current_frame_evidence(tmp_path):
                 time.sleep(0.05)
             status_after = manager.get_status()
             assert event is not None, status_after
-            assert event.track_id == 42
+            assert event.track_id == 1
             # Live dùng min_frames=2 + smooth_alpha nhanh nên bắt cắt vạch y=260 ngay ở frame 4 (box đáy y=270).
             assert event.bbox_xyxy == [100, 230, 150, 270]
             assert (tmp_path / "evidence" / f"{event.event_id}_full.jpg").is_file()
@@ -444,7 +443,7 @@ def test_both_yellow_keeps_yolo_running_without_evaluating_violations():
         predictor = None
         calls = 0
 
-        def track(self, *args, **kwargs):
+        def predict(self, *args, **kwargs):
             self.calls += 1
             return [SimpleNamespace(boxes=None, names={})]
 

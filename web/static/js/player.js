@@ -371,7 +371,7 @@ class VideoCanvasPlayer {
       this.ctx.globalAlpha = 1.0;
     }
 
-    // A YOLO box without a ByteTrack ID is visible, but never enters the rule engine.
+    // A YOLO box without a TrackFilter ID is visible, but never enters the rule engine.
     for (const detection of closestFrame.yolo_detections || []) {
       const [bx1, by1, bx2, by2] = detection.bbox_xyxy;
       const [x1, y1] = mapCoord(bx1, by1);

@@ -1,17 +1,18 @@
-"""Bộ ổn định track ID dùng chung cho Web Live và CLI MP4 (không phụ thuộc Django).
+"""Bộ theo dõi và ổn định track ID trực tiếp (không phụ thuộc Django hay ByteTrack).
 
-ByteTrack hay đổi ID khi xe bị che, đi nhanh hơn số frame xử lý được, hoặc khi
-độ tin cậy tụt một vài frame. Module này gom toàn bộ box của một frame và ghép lại
-theo 3 vòng:
+Luồng thực tế (``direct_tracking=True``) nhận trực tiếp danh sách hộp bao từ
+``YOLOv8n.predict()`` rồi gán và giữ ID theo hai vòng Hungarian kết hợp ngoại hình
+HSV+V/CIE Lab và bám mẫu ảnh xám (template matching + khóa tĩnh xe dừng):
 
-- Pass 1: giữ các ``raw_id`` đang hoạt động (chống cướp ID trong cùng frame) và
-  chặn trường hợp ByteTrack tái sử dụng một ``raw_id`` cũ cho xe khác (teleport).
-- Pass 2: ghép tối ưu toàn cục (Hungarian) giữa ``raw_id`` mới và các track vừa
-  mất, dùng cả vị trí dự đoán, vị trí cuối, IoU, tỉ lệ diện tích và histogram HSV+V.
-- Pass 3: nối tạm box ``raw_id is None`` (rớt ``conf``) vào track đã xác nhận vừa
-  mất trong thời gian rất ngắn; box không khớp vẫn là untracked.
+- Vòng 1 (``active_lock``): khóa chặt xe đứng yên hoặc chạy mượt tại chỗ để xe đi
+  ngang không cướp ID.
+- Vòng 2 (``stitch`` + ``bridge``): ghép tối ưu toàn cục (Hungarian) với các track
+  vừa mất dấu bằng vị trí dự đoán, IoU, tỉ lệ diện tích, histogram HSV+V + CIE Lab
+  và kiểm tra mẫu ảnh tại chỗ; hộp ``conf < new_track_conf`` chỉ nối dài track đã
+  xác nhận (không tạo track mới).
 
-Nhờ vậy ID ổn định được giữ qua các lần ByteTrack đổi ID, kể cả khi FPS thấp.
+Nhánh ``direct_tracking=False`` / ``update()`` chỉ giữ để tương thích với các ca
+kiểm thử đơn vị nhận ``raw_id`` ngoài.
 """
 from __future__ import annotations
 

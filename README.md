@@ -152,7 +152,7 @@ Các file nặng hoặc sinh ra lúc chạy bị `.gitignore`, không đẩy lê
 
 1. **Phát video và phủ box/ID** — MP4 và DroidCam đều dùng luồng MJPEG cùng canvas để hiển thị box, ID và quỹ đạo. Thanh tua MP4 gửi lệnh cho máy chủ qua `/api/live/playback/`.
 
-2. **Canvas Editor** — vẽ quy ước đường trên frame chụp; phần vẽ là quy ước để xét luật, không huấn luyện AI. Box YOLO không có ID chỉ dùng kiểm tra, không dùng chấm vi phạm; chỉ xe có ID ByteTrack và độ tin cậy đủ cao mới vào bộ quy tắc.
+2. **Canvas Editor** — vẽ quy ước đường trên frame chụp; phần vẽ là quy ước để xét luật, không huấn luyện AI. Box YOLO không có ID chỉ dùng kiểm tra, không dùng chấm vi phạm; chỉ xe được `TrackFilter` gán ID xác nhận mới vào bộ quy tắc.
 
 3. **Bảng đèn tín hiệu** — Tab **Tự động** có sáu thời lượng: xanh A, vàng A, đỏ chung sau A, xanh B, vàng B và đỏ chung sau B. Chu kỳ là tổng sáu giá trị. Thời gian đỏ của từng tuyến bằng chu kỳ trừ xanh và vàng của tuyến đó. Khi phát MP4, luật vượt đỏ dùng màu đang chạy trên web để thử hệ thống. Tạm dừng hoặc tua clip không đặt lại đèn. **Cả hai vàng** tạm dừng xét luật trong khi YOLO tiếp tục theo dõi xe.
 
